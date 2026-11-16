@@ -930,19 +930,52 @@ def _material_text(material):
 
 
 def search_materials(user, question, limit=5):
-    """Материалы, доступные пользователю, ранжированные по совпадению слов с вопросом."""
+    """
+    Материалы, доступные пользователю, ранжированные по комбинации
+    семантического сходства (векторный поиск через эмбеддинги) и ключевых слов.
+    """
     wanted = _terms(question)
-    if not wanted:
+    materials = list(visible_materials(user)[:500])
+    if not materials:
         return []
+
+    # Семантический векторный поиск через Ollama
+    q_vector = None
+    doc_vectors = {}
+    try:
+        from matching.ai import embedding_batch
+        doc_texts = [_material_text(m)[:500] for m in materials]
+        batch_inputs = [question] + doc_texts
+        vectors = embedding_batch(batch_inputs)
+        if vectors and len(vectors) == len(batch_inputs):
+            q_vector = vectors[0]
+            for m, v in zip(materials, vectors[1:]):
+                doc_vectors[m.id] = v
+    except Exception:
+        # Плавный fallback при недоступности модели эмбеддингов
+        pass
+
     scored = []
-    for material in visible_materials(user)[:500]:
+    for material in materials:
         body = _material_text(material)
         found = _terms(body)
         overlap = wanted & found
-        if not overlap:
-            continue
-        title_bonus = len(wanted & _terms(material.title)) * 2
-        scored.append((len(overlap) + title_bonus, material, body))
+        lexical_score = len(overlap) + (len(wanted & _terms(material.title)) * 2)
+
+        semantic_score = 0.0
+        if q_vector and material.id in doc_vectors:
+            try:
+                from matching.ai import cosine
+                sim = cosine(q_vector, doc_vectors[material.id])
+                if sim is not None and sim > 0:
+                    semantic_score = sim * 10.0
+            except Exception:
+                pass
+
+        total_score = lexical_score + semantic_score
+        if total_score > 0.5:
+            scored.append((total_score, material, body))
+
     scored.sort(key=lambda row: (-row[0], -row[1].id))
     return [(material, body) for _, material, body in scored[:limit]]
 

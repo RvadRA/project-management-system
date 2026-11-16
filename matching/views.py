@@ -318,6 +318,142 @@ class MatchingViewSet(viewsets.ViewSet):
         return Response(CandidateScoreSerializer(results, many=True).data)
 
 
+    @action(detail=False, methods=['get'], url_path='staffing-models')
+    def get_staffing_models(self, request):
+        """Получить список всех версий моделей и информацию об активной модели."""
+        from .staffing_service import StaffingService
+        from .ml_trainer import StaffingMLTrainer
+        active_model = StaffingService.get_active_model()
+        all_versions = StaffingMLTrainer.list_all_versions()
+        return Response({
+            'active_model': active_model,
+            'all_versions': all_versions
+        })
+
+    @action(detail=False, methods=['post'], url_path='staffing-train')
+    def train_staffing_model(self, request):
+        """Запустить обучение новой статистической модели на основе накопленной истории (только Администратор)."""
+        if not access.is_admin(request.user):
+            return Response(
+                {'error': 'Запуск переобучения модели доступен только системному администратору.'},
+                status=status.HTTP_403_FORBIDDEN
+            )
+        from .ml_trainer import StaffingMLTrainer
+        version_label = request.data.get('version_label')
+        auto_activate = request.data.get('auto_activate', True)
+        actor = request.user.username if request.user and request.user.is_authenticated else 'admin'
+        try:
+            result = StaffingMLTrainer.train_new_version(
+                version_label=version_label,
+                auto_activate=auto_activate,
+                actor=actor
+            )
+            return Response(result, status=status.HTTP_201_CREATED)
+        except ValueError as e:
+            return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as e:
+            return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    @action(detail=False, methods=['post'], url_path='staffing-activate')
+    def activate_staffing_model(self, request):
+        """Активировать конкретную версию модели или откатиться к экспертной (только Администратор)."""
+        if not access.is_admin(request.user):
+            return Response(
+                {'error': 'Управление версиями моделей и откат доступны только системному администратору.'},
+                status=status.HTTP_403_FORBIDDEN
+            )
+        from .ml_trainer import StaffingMLTrainer
+        model_version_id = request.data.get('model_version_id')
+        if not model_version_id:
+            return Response({'error': 'model_version_id is required'}, status=status.HTTP_400_BAD_REQUEST)
+        actor = request.user.username if request.user and request.user.is_authenticated else 'admin'
+        try:
+            StaffingMLTrainer.activate_version(model_version_id, actor=actor)
+            return Response({'status': 'activated', 'model_version_id': model_version_id})
+        except Exception as e:
+            return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+    @action(detail=False, methods=['post'], url_path='staffing-recommend')
+    def recommend_for_task(self, request):
+        """Сгенерировать рекомендацию с расчётом K, P, T, Q, A, D и зафиксировать снимки."""
+        from .staffing_service import StaffingService
+        from workflows.models import WorkflowTask
+        task_id = request.data.get('task_id')
+        if not task_id:
+            return Response({'error': 'task_id is required'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            task = WorkflowTask.objects.get(id=task_id)
+        except WorkflowTask.DoesNotExist:
+            return Response({'error': f'Task {task_id} not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        required_skills = request.data.get('required_skills')
+        result = StaffingService.generate_task_recommendation(
+            task=task,
+            required_skills=required_skills
+        )
+        return Response(result)
+
+    @action(detail=False, methods=['post'], url_path='staffing-assign')
+    def record_assignment(self, request):
+        """Зафиксировать назначение исполнителя и снимок его параметров."""
+        from .staffing_service import StaffingService
+        from workflows.models import WorkflowTask
+        from .models import EmployeeProfile
+        task_id = request.data.get('task_id')
+        employee_id = request.data.get('employee_id')
+        recommendation_id = request.data.get('recommendation_id')
+        candidate_id = request.data.get('candidate_id')
+
+        if not task_id or not employee_id:
+            return Response({'error': 'task_id and employee_id are required'}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            task = WorkflowTask.objects.get(id=task_id)
+            profile = EmployeeProfile.objects.get(id=employee_id)
+        except Exception as e:
+            return Response({'error': str(e)}, status=status.HTTP_404_NOT_FOUND)
+
+        actor = request.user.username if request.user and request.user.is_authenticated else 'pm'
+        assignment_id = StaffingService.record_assignment_with_snapshot(
+            task=task,
+            profile=profile,
+            recommendation_id=recommendation_id,
+            candidate_id=candidate_id,
+            assigned_by=actor
+        )
+        # Также связываем в Django WorkflowTask
+        task.assigned_to = profile.user
+        task.save(update_fields=['assigned_to'])
+
+        return Response({'status': 'assigned', 'assignment_id': assignment_id})
+
+    @action(detail=False, methods=['post'], url_path='staffing-outcome')
+    def record_outcome(self, request):
+        """Зафиксировать результат выполнения задачи (дефекты, возвраты, качество)."""
+        from .staffing_service import StaffingService
+        from workflows.models import WorkflowTask
+        task_id = request.data.get('task_id')
+        if not task_id:
+            return Response({'error': 'task_id is required'}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            task = WorkflowTask.objects.get(id=task_id)
+        except WorkflowTask.DoesNotExist:
+            return Response({'error': f'Task {task_id} not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        outcome_id = StaffingService.record_task_outcome(
+            task=task,
+            assignment_id=request.data.get('assignment_id'),
+            accepted=request.data.get('accepted', True),
+            quality_score=float(request.data.get('quality_score', 85.0)),
+            critical_defects=int(request.data.get('critical_defects', 0)),
+            total_defects=int(request.data.get('total_defects', 0)),
+            rework_count=int(request.data.get('rework_count', 0)),
+            actual_effort_hours=request.data.get('actual_effort_hours')
+        )
+        return Response({'status': 'recorded', 'outcome_id': outcome_id})
+
+
 class SkillViewSet(viewsets.ModelViewSet):
     queryset = Skill.objects.all().order_by('category', 'name')
     serializer_class = SkillSerializer

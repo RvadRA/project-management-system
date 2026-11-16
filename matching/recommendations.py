@@ -264,6 +264,13 @@ def recommend_for_draft(project, draft):
                 'Draft embeddings are unavailable; keeping deterministic ranking: %s', exc,
             )
 
+    active_model = None
+    try:
+        from .staffing_service import StaffingService
+        active_model = StaffingService.get_active_model()
+    except Exception as exc:
+        logger.warning('Could not load active staffing model for draft: %s', exc)
+
     for candidate in eligible:
         semantic = None
         if task_vector is not None:
@@ -276,23 +283,72 @@ def recommend_for_draft(project, draft):
         else:
             candidate.details['semantic_similarity'] = round(semantic, 4)
             candidate.details['semantic_available'] = True
-            candidate.total_score = round(candidate.total_score * .8 + semantic * .2, 4)
-        candidate.explanation = deterministic_explanation(candidate, semantic)
-        candidate.details['explanation_source'] = 'deterministic'
+
+        if active_model:
+            task_dict = {
+                'project': project,
+                'task_type': getattr(task, 'task_type', None) or 'DEVELOPMENT',
+                'due_date': end,
+            }
+            skill_names = {s.id: s.name for s in Skill.objects.filter(id__in=[req.skill_id for req in required])} if required else {}
+            req_list = [{"name": skill_names.get(req.skill_id, ""), "skill_id": req.skill_id, "min_level": req.min_level} for req in required]
+            criteria = StaffingService.calculate_criteria(candidate.employee, task_dict, req_list)
+            score_val, prob_val = StaffingService.score_candidate(criteria, active_model)
+            candidate.total_score = round(prob_val, 4)
+            candidate.details['criteria'] = criteria
+            candidate.details['model_version'] = active_model['version_label']
+            candidate.details['model_type'] = active_model['model_type']
+            candidate.details['score_probability'] = prob_val
+            candidate.competence_fit = criteria['K']
+            candidate.experience_similarity = criteria['P']
+            candidate.availability = criteria['A']
+            candidate.past_performance = criteria['Q']
+            candidate.cost_fit = criteria['D']
+
+            strengths = []
+            if criteria['K'] >= 0.7:
+                strengths.append("навыки подтверждены")
+            if criteria['P'] >= 0.7:
+                strengths.append("опыт в проекте")
+            if criteria['A'] >= 0.7:
+                strengths.append("высокая доступность")
+
+            explanation_body = (
+                f"Вероятность успеха: {prob_val:.0%} по модели {active_model['version_label']} "
+                f"(K={criteria['K']:.2f}, P={criteria['P']:.2f}, T={criteria['T']:.2f}, "
+                f"Q={criteria['Q']:.2f}, A={criteria['A']:.2f}, D={criteria['D']:.2f})."
+            )
+            if strengths:
+                explanation_body += " " + "; ".join(strengths).capitalize() + "."
+            candidate.explanation = explanation_body
+            candidate.details['explanation_source'] = f"ai_staffing_{active_model['version_label']}"
+        else:
+            candidate.total_score = round(candidate.total_score * .8 + (semantic or 0.0) * .2, 4)
+            candidate.explanation = deterministic_explanation(candidate, semantic)
+            candidate.details['explanation_source'] = 'deterministic'
 
     eligible.sort(key=lambda item: item.total_score, reverse=True)
     top = eligible[:TOP_LIMIT]
-    _explain_top_candidates(top, task, requirements)
+    if not active_model:
+        _explain_top_candidates(top, task, requirements)
 
     if not top and candidates:
         warnings.append('Среди сотрудников нет кандидатов, прошедших обязательные условия.')
     if degraded:
         warnings.append('Проверьте навыки и срок вручную: анализ задачи выполнен без модели.')
 
+    formula_desc = (
+        f"Интеллектуальная модель {active_model['version_label']} ({active_model['model_type']}): P(Y=1) = 1 / (1 + exp(-Z))"
+        if active_model else
+        '0.80 × deterministic score + 0.20 × semantic similarity (when available)'
+    )
+
     return {
         'requirements': requirements,
         'scoring': {
-            'formula': '0.80 × deterministic score + 0.20 × semantic similarity (when available)',
+            'formula': formula_desc,
+            'model_version': active_model['version_label'] if active_model else None,
+            'model_type': active_model['model_type'] if active_model else 'expert',
             'constraints': (
                 'All extracted catalog skills at level 2+ and availability above zero.'
                 if required else

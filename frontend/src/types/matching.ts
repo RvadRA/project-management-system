@@ -53,7 +53,10 @@ export interface ScoreDetails {
   semantic_similarity?: number | null;
   semantic_available?: boolean;
   deterministic_score?: number;
-  explanation_source?: 'llm' | 'deterministic';
+  explanation_source?: string;
+  criteria?: Record<string, number>;
+  model_version?: string;
+  model_type?: string;
 }
 
 export interface ScoreResult {

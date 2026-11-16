@@ -12,6 +12,7 @@ import { toast } from 'react-hot-toast';
 import { niceConfirm } from '../utils/confirm';
 import { toDateKey, toEndOfDayIso } from '../utils/dates';
 import { downloadFile } from '../api/client';
+import TaskAcceptanceModal from '../components/workflows/TaskAcceptanceModal';
 
 
 type TaskStatus = 'TODO' | 'IN_PROGRESS' | 'REVIEW' | 'DONE' | 'ESCALATED';
@@ -118,6 +119,7 @@ export default function Workflows() {
   const [isReviewModalOpen, setIsReviewModalOpen] = useState(false);
   const [reviewComment, setReviewComment] = useState('');
   const [reviewingTask, setReviewingTask] = useState<any | null>(null);
+  const [acceptingTask, setAcceptingTask] = useState<any | null>(null);
   const [isSubmitModalOpen, setIsSubmitModalOpen] = useState(false);
   const [submittingTaskRef, setSubmittingTaskRef] = useState<any | null>(null);
   const [reportData, setReportData] = useState({ text_content: '', checklist: [] as any[], files: [] as File[] });
@@ -1546,24 +1548,36 @@ export default function Workflows() {
                 <X size={14} /> Вернуть на доработку
               </button>
               <button
-                onClick={async () => {
-                  try {
-                    await approveTask(reviewingTask.id);
-                  } catch (err: any) {
-                    toast.error(extractError(err, 'Не удалось утвердить задачу'));
-                    return;
-                  }
+                onClick={() => {
+                  setAcceptingTask(reviewingTask);
                   setIsReviewModalOpen(false);
-                  setReviewComment('');
-                  toast.success("Задача успешно утверждена");
                 }}
                 className="flex-1 flex items-center justify-center gap-2 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-lg shadow-emerald-900/20 transition-all"
               >
-                <CheckCircle2 size={14} /> Утвердить
+                <CheckCircle2 size={14} /> Оценить и утвердить
               </button>
             </div>
           </div>
         </div>
+      )}
+
+      {/* Modal: Task Acceptance with AI staffing metrics */}
+      {acceptingTask && (
+        <TaskAcceptanceModal
+          task={acceptingTask}
+          isOpen={!!acceptingTask}
+          onClose={() => setAcceptingTask(null)}
+          onSuccess={async () => {
+            try {
+              await approveTask(acceptingTask.id);
+              toast.success('Задача утверждена и результаты зафиксированы в AI-модели!');
+            } catch (err: any) {
+              console.error(err);
+            }
+            setAcceptingTask(null);
+            setReviewComment('');
+          }}
+        />
       )}
 
       {/* Modal: Submit Task Report */}

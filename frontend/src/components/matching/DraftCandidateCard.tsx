@@ -107,6 +107,20 @@ export default function DraftCandidateCard({
             </div>
             <p className="text-[11px] leading-relaxed text-slate-300">{explanationText(result.explanation)}</p>
           </div>
+          {result.details?.criteria && typeof result.details.criteria === 'object' && (
+            <div className="rounded-lg bg-slate-900/90 border border-slate-800 p-2 space-y-1">
+              <span className="text-[9px] font-semibold text-slate-400 uppercase tracking-wider block">
+                Критерии модели подбора ({result.details.model_version || 'ai_staffing'}):
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {Object.entries(result.details.criteria as Record<string, number>).map(([code, val]) => (
+                  <span key={code} className="text-[10px] px-2 py-0.5 rounded bg-slate-800 border border-slate-700/80 text-slate-300">
+                    <span className="text-violet-400 font-bold">{code}</span>: {typeof val === 'number' ? val.toFixed(2) : val}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
           <div className="grid grid-cols-1 gap-2 text-[10px] text-slate-400 sm:grid-cols-2">
             <span className="flex items-start gap-1.5">
               <Info size={11} className="mt-0.5 flex-shrink-0" />

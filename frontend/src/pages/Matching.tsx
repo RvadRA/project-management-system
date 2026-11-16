@@ -8,6 +8,8 @@ import MemberRoleSelect from '../components/MemberRoleSelect';
 import AllocationInput from '../components/AllocationInput';
 import AssignmentConfirmDialog from '../components/matching/AssignmentConfirmDialog';
 import CandidateCard from '../components/matching/CandidateCard';
+import ModelRegistryBanner from '../components/matching/ModelRegistryBanner';
+import StaffingCandidateCard, { type StaffingCandidate } from '../components/matching/StaffingCandidateCard';
 import { projectPerms, resolveMemberRole } from '../utils/roles';
 import {
   formatAvailabilityScore, formatDateKey, getGradient, getInitials, isAvailabilityKnown,
@@ -77,6 +79,8 @@ export default function Matching() {
   const [ran, setRan] = useState(false);
   const [loading, setLoading] = useState(false);
   const [results, setResults] = useState<ScoreResult[]>([]);
+  const [staffingCandidates, setStaffingCandidates] = useState<StaffingCandidate[]>([]);
+  const [staffingRecId, setStaffingRecId] = useState<string | null>(null);
   const [aiRequirements, setAiRequirements] = useState<AiRequirements | null>(null);
   const [aiScoring, setAiScoring] = useState<ScoringMeta | null>(null);
   const [excludedCandidates, setExcludedCandidates] = useState<ExcludedCandidate[]>([]);
@@ -238,6 +242,17 @@ export default function Matching() {
     setSelectedCandidateIds([]);
     setShowAllCandidates(false);
     try {
+      // 1. Запрос к интеллектуальному модулю подбора со схемой ai_staffing (K, P, T, Q, A, D)
+      try {
+        const staffingRes = await api.post('/matching/staffing-recommend/', { task_id: id });
+        if (staffingRes.data?.candidates) {
+          setStaffingCandidates(staffingRes.data.candidates);
+          setStaffingRecId(staffingRes.data.recommendation_id);
+        }
+      } catch (staffingErr) {
+        console.warn('AI staffing service fallback:', staffingErr);
+      }
+
       // Тот же движок и те же веса, что в общем подборе: навыки берутся из текста задачи,
       // домен и бюджет — из её проекта, период — до дедлайна
       const response = await api.post(`/matching/ai-recommend/${id}/`, { weights: weightsPayload() });
@@ -284,6 +299,8 @@ export default function Matching() {
   const resetRunState = () => {
     setRan(false);
     setResults([]);
+    setStaffingCandidates([]);
+    setStaffingRecId(null);
     setPendingAssignment(null);
     setSelectedCandidateIds([]);
     setShowAllCandidates(false);
@@ -357,6 +374,18 @@ export default function Matching() {
         }
 
         await api.patch(`/workflows/tasks/${request.taskId}/`, { assigned_to: emp.user.id });
+        
+        // Фиксация неизменяемого аналитического снимка в ai_staffing
+        try {
+          await api.post('/matching/staffing-assign/', {
+            task_id: request.taskId,
+            employee_id: emp.id,
+            recommendation_id: staffingRecId,
+          });
+        } catch (assignLogErr) {
+          console.warn('Failed to record staffing snapshot:', assignLogErr);
+        }
+
         taskSaved = true;
         setPendingAssignment(null);
         setIsCompareModalOpen(false);
@@ -428,8 +457,10 @@ export default function Matching() {
         <h1 className="text-2xl font-bold text-slate-100 flex items-center gap-2">
           <Zap size={22} className="text-violet-400" /> Подбор команды
         </h1>
-        <p className="text-sm text-slate-400 mt-1">Умный матчинг сотрудников по компетенциям, загрузке и результативности</p>
+        <p className="text-sm text-slate-400 mt-1">Интеллектуальный подбор исполнителей с адаптивным самообучением моделей</p>
       </div>
+
+      <ModelRegistryBanner />
 
       <div className="grid grid-cols-3 gap-6 flex-1 items-start">
         <div className="col-span-1 space-y-4 sticky top-0">
@@ -724,31 +755,72 @@ export default function Matching() {
                   )}
                 </div>
               )}
-              {visibleResults.map((r, i) => (
-                <CandidateCard
-                  key={`${r.employee_id}-${taskMatchContext?.id ?? 'general'}`}
-                  result={r}
-                  rank={i + 1}
-                  projects={projects}
-                  globalRoles={globalRoles}
-                  isTaskMatch={matchingMode === 'task'}
-                  taskContext={taskMatchContext}
-                  competenceFilterApplied={competenceFilterApplied}
-                  requestedWeights={weights}
-                  onRequestAssign={requestAssignment}
-                  highlightedEmpId={highlightedEmpId}
-                  defaultStart={dateFrom}
-                  defaultEnd={dateTo}
-                  isChecked={selectedCandidateIds.includes(r.employee_id)}
-                  onCheck={() => {
-                    if (selectedCandidateIds.includes(r.employee_id)) {
-                      setSelectedCandidateIds(prev => prev.filter(id => id !== r.employee_id));
-                    } else {
-                      setSelectedCandidateIds(prev => [...prev, r.employee_id]);
-                    }
-                  }}
-                />
-              ))}
+              {matchingMode === 'task' && staffingCandidates.length > 0 ? (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between text-xs text-slate-400 px-1">
+                    <span className="font-semibold text-slate-200">
+                      Рекомендации AI по критериям K, P, T, Q, A, D ({staffingCandidates.length}):
+                    </span>
+                    <span className="text-[11px] text-indigo-400">Снимки характеристик фиксируются в аналитической базе</span>
+                  </div>
+                  {staffingCandidates.map((c) => (
+                    <StaffingCandidateCard
+                      key={c.employee_id}
+                      candidate={c}
+                      isAssigned={taskMatchContext?.assignedToId === c.employee_id}
+                      onAssign={() => {
+                        const emp = employees.find(e => e.id === c.employee_id);
+                        const prj = taskMatchContext?.project ?? targetProject;
+                        if (!emp || !selectedTaskId || !prj) return;
+                        requestAssignment({
+                          employeeId: c.employee_id,
+                          employeeUserId: emp.user.id,
+                          employeeName: emp.user.full_name || emp.user.username,
+                          employeePosition: emp.position || c.position || 'Разработчик',
+                          projectId: prj.id,
+                          projectName: prj.name,
+                          role: c.position || 'Разработчик',
+                          load: 100,
+                          start: taskMatchContext?.start || dateFrom,
+                          end: taskMatchContext?.end || dateTo,
+                          isTaskAssignment: true,
+                          taskId: Number(selectedTaskId),
+                          taskName: selectedTask?.name || 'Задача',
+                          alreadyMember: true,
+                          currentAssigneeId: taskMatchContext?.assignedToId ?? null,
+                          currentAssigneeName: taskMatchContext?.assignedToName ?? null,
+                        });
+                      }}
+                    />
+                  ))}
+                </div>
+              ) : (
+                visibleResults.map((r, i) => (
+                  <CandidateCard
+                    key={`${r.employee_id}-${taskMatchContext?.id ?? 'general'}`}
+                    result={r}
+                    rank={i + 1}
+                    projects={projects}
+                    globalRoles={globalRoles}
+                    isTaskMatch={matchingMode === 'task'}
+                    taskContext={taskMatchContext}
+                    competenceFilterApplied={competenceFilterApplied}
+                    requestedWeights={weights}
+                    onRequestAssign={requestAssignment}
+                    highlightedEmpId={highlightedEmpId}
+                    defaultStart={dateFrom}
+                    defaultEnd={dateTo}
+                    isChecked={selectedCandidateIds.includes(r.employee_id)}
+                    onCheck={() => {
+                      if (selectedCandidateIds.includes(r.employee_id)) {
+                        setSelectedCandidateIds(prev => prev.filter(id => id !== r.employee_id));
+                      } else {
+                        setSelectedCandidateIds(prev => [...prev, r.employee_id]);
+                      }
+                    }}
+                  />
+                ))
+              )}
               {results.length > 3 && (
                 <button
                   type="button"
