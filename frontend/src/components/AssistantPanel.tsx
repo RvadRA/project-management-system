@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type TextareaHTMLAttributes } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Sparkles, X, Mic, Square, Loader2, Wand2, Send, AlertTriangle, FileText, RefreshCw, CheckCircle2, ArrowRight, Maximize2, Minimize2, Copy, Trash2, Globe2 } from 'lucide-react';
+import {
+  Sparkles, X, Mic, Square, Loader2, Wand2, Send, AlertTriangle, FileText, RefreshCw, CheckCircle2, ArrowRight, Maximize2, Minimize2, Copy, Trash2, Globe2, AudioLines,
+} from 'lucide-react';
 import { toast } from 'react-hot-toast';
 import api from '../api/client';
 import { useAppContext } from '../context/AppContext';
@@ -37,6 +39,14 @@ import {
   micProblemFrom, microphoneState, startRecording,
   type MicProblem, type Recording,
 } from '../utils/audio';
+import {
+  DEFAULT_TRANSCRIBE_ENGINE,
+  TRANSCRIBE_ENGINE_LABEL,
+  isSelectedEngineAvailable,
+  selectedEngineError,
+  type TranscribeEngine,
+  type TranscribeProviderStatus,
+} from '../utils/transcribeProvider';
 
 type Tab = 'task' | 'ask';
 
@@ -133,6 +143,8 @@ interface ProviderStatus {
 interface StatusResponse {
   chat_available: boolean;
   transcribe_available: boolean;
+  default_transcribe_provider?: TranscribeEngine;
+  transcribe_providers?: TranscribeProviderStatus[];
   max_record_seconds: number;
   max_audio_mb?: number;
   transcribe_error?: string;
@@ -218,6 +230,9 @@ export function AssistantPanel() {
   const [correctingTranscript, setCorrectingTranscript] = useState(false);
   const [requestingMic, setRequestingMic] = useState(false);
   const [language, setLanguage] = useState<'auto' | 'ru' | 'en' | 'uz'>('ru');
+  const [transcribeEngine, setTranscribeEngine] = useState<TranscribeEngine>(DEFAULT_TRANSCRIBE_ENGINE);
+  const selectedEngineReady = isSelectedEngineAvailable(transcribeEngine, status);
+  const activeTranscribeError = selectedEngineError(transcribeEngine, status);
   const [micProblem, setMicProblem] = useState<MicProblem | null>(null);
   const [parsing, setParsing] = useState(false);
   const [parseError, setParseError] = useState<string | null>(null);
@@ -408,6 +423,7 @@ export function AssistantPanel() {
       const body = new FormData();
       body.append('audio', audio, 'speech.wav');
       body.append('language', language);
+      body.append('provider', transcribeEngine);
       const res = await api.post<{ text: string; provider: string }>('/ai/transcribe/', body, { timeout: 120000 });
       if (generation !== taskGeneration.current) return;
       if (res.data.text) {
@@ -450,8 +466,8 @@ export function AssistantPanel() {
 
   const startVoice = async () => {
     const generation = taskGeneration.current;
-    if (status && !status.transcribe_available) {
-      toast.error('Локальное распознавание речи недоступно. Проверьте установку faster-whisper на сервере.');
+    if (status && !selectedEngineReady) {
+      toast.error(activeTranscribeError || `Локальное распознавание речи (${TRANSCRIBE_ENGINE_LABEL[transcribeEngine]}) недоступно.`);
       return;
     }
     const limit = status?.max_record_seconds ?? 60;
@@ -920,7 +936,7 @@ export function AssistantPanel() {
                     <div className="mt-3 flex flex-col gap-3 rounded-xl border border-slate-800/80 bg-slate-950/40 p-3 sm:flex-row sm:items-center">
                       <button
                         type="button" onClick={recording ? () => void finishRecording() : () => void startVoice()}
-                        disabled={transcribing || correctingTranscript || requestingMic || parsing || (!recording && !!status && !status.transcribe_available)}
+                        disabled={transcribing || correctingTranscript || requestingMic || parsing || (!recording && !!status && !selectedEngineReady)}
                         className={`flex h-14 w-14 flex-shrink-0 items-center justify-center self-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-400 sm:self-auto ${
                           recording ? 'border-red-400/50 bg-red-500/15 text-red-300 shadow-lg shadow-red-950/25' : 'border-violet-400/40 bg-violet-600 text-white shadow-lg shadow-violet-950/35 hover:bg-violet-500'
                         }`}
@@ -933,23 +949,41 @@ export function AssistantPanel() {
                           {transcribing ? 'Распознаю речь…' : correctingTranscript ? 'Исправляю текст…' : requestingMic ? 'Ожидаю разрешение микрофона…' : recording ? `Идёт запись · ${seconds} с` : 'Нажмите, чтобы говорить'}
                         </p>
                         <p className="mt-1 text-[10px] leading-relaxed text-slate-400">
-                          До {status?.max_record_seconds ?? 60} секунд · распознавание выполняется локально
+                          До {status?.max_record_seconds ?? 60} секунд · локально ({TRANSCRIBE_ENGINE_LABEL[transcribeEngine]})
                         </p>
                       </div>
-                      <label className="flex min-h-10 items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-900/70 px-3 text-xs text-slate-400 sm:min-w-40">
-                        <span className="flex items-center gap-1.5"><Globe2 size={13} /> Язык</span>
-                        <select
-                          value={language}
-                          onChange={event => setLanguage(event.target.value as typeof language)}
-                          disabled={recording || transcribing || correctingTranscript || requestingMic}
-                          className="max-w-[70%] bg-transparent text-slate-100 outline-none focus:text-violet-200 disabled:opacity-50"
-                        >
-                          <option value="auto">Автоопределение</option>
-                          <option value="ru">Русский</option>
-                          <option value="en">Английский</option>
-                          <option value="uz">Узбекский</option>
-                        </select>
-                      </label>
+                      <div className="flex flex-col gap-2 sm:min-w-48">
+                        <label className="flex min-h-9 items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-900/70 px-3 text-xs text-slate-400">
+                          <span className="flex items-center gap-1.5"><AudioLines size={13} /> Движок</span>
+                          <select
+                            aria-label="Движок распознавания речи"
+                            value={transcribeEngine}
+                            onChange={event => setTranscribeEngine(event.target.value as TranscribeEngine)}
+                            disabled={recording || transcribing || correctingTranscript || requestingMic}
+                            className="max-w-[70%] bg-transparent text-slate-100 outline-none focus:text-violet-200 disabled:opacity-50"
+                          >
+                            <option value="faster-whisper">{TRANSCRIBE_ENGINE_LABEL['faster-whisper']}</option>
+                            <option value="tinyasr">
+                              {TRANSCRIBE_ENGINE_LABEL.tinyasr}
+                              {status?.transcribe_providers?.some(p => p.name === 'tinyasr' && !p.available) ? ' · не настроен' : ''}
+                            </option>
+                          </select>
+                        </label>
+                        <label className="flex min-h-9 items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-900/70 px-3 text-xs text-slate-400">
+                          <span className="flex items-center gap-1.5"><Globe2 size={13} /> Язык</span>
+                          <select
+                            value={language}
+                            onChange={event => setLanguage(event.target.value as typeof language)}
+                            disabled={recording || transcribing || correctingTranscript || requestingMic}
+                            className="max-w-[70%] bg-transparent text-slate-100 outline-none focus:text-violet-200 disabled:opacity-50"
+                          >
+                            <option value="auto">Автоопределение</option>
+                            <option value="ru">Русский</option>
+                            <option value="en">Английский</option>
+                            <option value="uz">Узбекский</option>
+                          </select>
+                        </label>
+                      </div>
                     </div>
                     <div className="mt-2">
                       <AutoGrowTextarea
@@ -1071,14 +1105,19 @@ export function AssistantPanel() {
                         )}
                       </div>
                     )}
-                    {status && !status.transcribe_available && (
+                    {status && !selectedEngineReady && (
                       <p className="text-[11px] text-amber-300/90 mt-2">
-                        {status.transcribe_error || 'Локальное распознавание недоступно.'} Текст можно ввести вручную.
+                        {activeTranscribeError || 'Локальное распознавание недоступно.'} Текст можно ввести вручную.
+                      </p>
+                    )}
+                    {transcribeEngine === 'tinyasr' && selectedEngineReady && language === 'auto' && (
+                      <p className="text-[11px] text-slate-400 mt-2">
+                        В режиме автоопределения TinyASR выбирает между русским и английским. Для узбекского выберите «Узбекский».
                       </p>
                     )}
                     <div className="mt-4 flex flex-col gap-3 border-t border-slate-800/80 pt-3 sm:flex-row sm:items-start sm:justify-between">
                       <p className="max-w-2xl text-[11px] leading-relaxed text-slate-400">
-                        Аудио распознаётся локально faster-whisper и не отправляется в Ollama или облако.
+                        Аудио распознаётся локально (faster-whisper или TinyASR) и не отправляется в Ollama или облако.
                         Коррекция текста выполняется локальной Ollama только по нажатию «Исправить текст».
                         Разбор поручения использует текущий текст и не запускает коррекцию повторно.
                         {status?.max_record_seconds ? ` До ${status.max_record_seconds} секунд.` : ''}

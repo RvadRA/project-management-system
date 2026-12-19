@@ -347,6 +347,16 @@ STT_MODEL_CACHE_DIR = Path(env(
     'STT_MODEL_CACHE_DIR',
     str(Path.home() / '.cache' / 'projectms' / 'faster-whisper'),
 )).expanduser()
+TINYASR_ENABLED = env_bool('TINYASR_ENABLED', False)
+TINYASR_MODEL_DIR = Path(env(
+    'TINYASR_MODEL_DIR',
+    str(Path.home() / '.cache' / 'projectms' / 'tinyasr'),
+)).expanduser()
+TINYASR_LIB_PATH = env('TINYASR_LIB_PATH', '').strip()
+TINYASR_MODEL_RU_EN_PATH = env('TINYASR_MODEL_RU_EN_PATH', '').strip()
+TINYASR_MODEL_UZ_PATH = env('TINYASR_MODEL_UZ_PATH', '').strip()
+TINYASR_VAD_PATH = env('TINYASR_VAD_PATH', '').strip()
+TINYASR_BEAM_SIZE = max(1, env_int('TINYASR_BEAM_SIZE', 1))
 
 # ---------------------------------------------------------------------------
 # Журнал событий безопасности (неудачные входы, отказы в доступе)

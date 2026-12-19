@@ -70,3 +70,46 @@ Ollama освобождает свою модель после запроса п
 его можно передать существующему разбору поручения без исправлений. Проверяйте
 сроки, числа, имена, требования, навыки, отрицания и условия: локальная модель
 может предложить неточную правку, и качество надо проверять на реальных записях.
+
+## Второй движок распознавания: TinyASR (ru / en / uz)
+
+В ассистент добавлен опциональный второй локальный движок — [TinyASR](https://github.com/dkaraush/tinyasr)
+(вызывается через C API и `ctypes`, без отправки аудио в облако или Ollama).
+`faster-whisper` остаётся движком по умолчанию; переключение доступно в панели
+«ИИ-ассистент» (поле «Движок»).
+
+### Подготовка библиотеки и моделей
+
+1. Соберите разделяемую библиотеку из `https://github.com/dkaraush/tinyasr` с
+   поддержкой `c-api` (требуется Rust / Cargo):
+   ```powershell
+   git clone https://github.com/dkaraush/tinyasr.git
+   cd tinyasr
+   cargo build --release --features c-api
+   ```
+   Проверьте сигнатуры `tinyasr_load`, `tinyasr_free`, `tinyasr_file_new`,
+   `tinyasr_file_next`, `tinyasr_file_free` в `include/tinyasr.h` на совместимость
+   с `assistant/providers/tinyasr.py`.
+2. Скачайте и распакуйте модели из [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR):
+   - `en-ru-uk.tzf.gz` → `en-ru-uk.tzf` (русский и английский)
+   - `uz.tzf.gz` → `uz.tzf` (узбекский)
+   - `silero_vad.onnx` (обязателен для `tinyasr_load`)
+3. Положите библиотеку (`tinyasr.dll` на Windows / `libtinyasr.so` на Linux) и
+   распакованные модели в каталог `~/.cache/projectms/tinyasr` (или задайте пути
+   переменными окружения) и включите провайдер:
+
+```powershell
+$env:TINYASR_ENABLED = "True"
+$env:TINYASR_MODEL_DIR = "$HOME\.cache\projectms\tinyasr"
+# При необходимости переопределите пути к отдельным файлам:
+# $env:TINYASR_LIB_PATH = "C:\path\to\tinyasr.dll"
+# $env:TINYASR_MODEL_RU_EN_PATH = "C:\path\to\en-ru-uk.tzf"
+# $env:TINYASR_MODEL_UZ_PATH = "C:\path\to\uz.tzf"
+# $env:TINYASR_VAD_PATH = "C:\path\to\silero_vad.onnx"
+# $env:TINYASR_BEAM_SIZE = "1"
+.\venv\Scripts\python.exe manage.py runserver
+```
+
+Для узбекского языка в TinyASR выберите язык «Узбекский» (`uz`), так как
+`uz.tzf` — отдельный пакет от `en-ru-uk.tzf`. В режиме «Автоопределение»
+используется `en-ru-uk.tzf` с ограничением языков `en,ru`.

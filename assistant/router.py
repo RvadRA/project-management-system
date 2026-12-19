@@ -1,8 +1,9 @@
 """
 Provider routing for the AI assistant.
 
-Ollama handles chat and task analysis; local faster-whisper handles speech
-transcription. Neither path falls back to an external service.
+Ollama handles chat and task analysis; local faster-whisper (default) and
+optional TinyASR handle speech transcription. Neither path falls back to an
+external service.
 """
 import logging
 
@@ -11,6 +12,7 @@ from django.core.cache import cache
 from .providers.base import ProviderError
 from .providers.faster_whisper import FasterWhisperProvider
 from .providers.ollama import OllamaProvider
+from .providers.tinyasr import TinyASRProvider
 
 log = logging.getLogger('ai')
 
@@ -25,6 +27,13 @@ REASONS = {
 
 HEALTH_CACHE_KEY = 'ai:ollama:health'
 STT_HEALTH_CACHE_KEY = 'ai:faster-whisper:health'
+TINYASR_HEALTH_CACHE_KEY = 'ai:tinyasr:health'
+DEFAULT_TRANSCRIBE_PROVIDER = 'faster-whisper'
+TRANSCRIBE_PROVIDER_NAMES = ('faster-whisper', 'tinyasr')
+_HEALTH_CACHE_KEYS = {
+    'faster-whisper': STT_HEALTH_CACHE_KEY,
+    'tinyasr': TINYASR_HEALTH_CACHE_KEY,
+}
 
 
 class AllProvidersFailed(Exception):
@@ -43,16 +52,20 @@ def providers():
 
 def all_providers():
     """Return the local providers for chat and speech recognition."""
-    return [*providers(), FasterWhisperProvider()]
+    return [*providers(), FasterWhisperProvider(), TinyASRProvider()]
 
 
-def _providers_for(operation):
-    return providers() if operation == 'chat' else [FasterWhisperProvider()]
+def _providers_for(operation, preferred=None):
+    if operation == 'chat':
+        return providers()
+    if preferred == 'tinyasr':
+        return [TinyASRProvider()]
+    return [FasterWhisperProvider()]
 
 
 def _health(provider):
     """Short-lived probe so the status endpoint does not wait on every poll."""
-    cache_key = STT_HEALTH_CACHE_KEY if provider.name == 'faster-whisper' else HEALTH_CACHE_KEY
+    cache_key = _HEALTH_CACHE_KEYS.get(provider.name, HEALTH_CACHE_KEY)
     cached = cache.get(cache_key)
     if cached is not None:
         return cached
@@ -104,9 +117,13 @@ def local_chat(messages, **options):
     return chat(messages, **options)
 
 
-def transcribe(wav_bytes, language='ru'):
+def transcribe(wav_bytes, language='ru', provider=None):
     """Recognize speech locally without sending audio to Ollama or a cloud API."""
-    return run('transcribe', lambda provider: provider.transcribe(wav_bytes, language=language))
+    return run(
+        'transcribe',
+        lambda selected: selected.transcribe(wav_bytes, language=language),
+        only=_providers_for('transcribe', preferred=provider),
+    )
 
 
 def status():
@@ -132,3 +149,4 @@ def reset_pauses():
     """Clear cached local model health so the next status call re-probes."""
     cache.delete(HEALTH_CACHE_KEY)
     cache.delete(STT_HEALTH_CACHE_KEY)
+    cache.delete(TINYASR_HEALTH_CACHE_KEY)

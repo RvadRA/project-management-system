@@ -22,6 +22,7 @@ from .models import AIRequestLog
 from .providers.base import ProviderError
 from .providers.faster_whisper import FasterWhisperProvider
 from .providers.ollama import OllamaProvider
+from .providers.tinyasr import TinyASRProvider
 
 
 def fake_recommendation_embeddings(task_text, profiles, persist=False, force=False, keep_alive=None):
@@ -104,16 +105,20 @@ class FailoverTests(AITestCase):
 
     def test_only_local_provider_is_configured(self):
         self.assertEqual([p.name for p in router.providers()], [LOCAL])
-        self.assertEqual([p.name for p in router.all_providers()], [LOCAL, 'faster-whisper'])
+        self.assertEqual([p.name for p in router.all_providers()], [LOCAL, 'faster-whisper', 'tinyasr'])
 
     def test_status_lists_local_chat_and_speech_providers(self):
         with (
             mock.patch.object(OllamaProvider, 'probe', return_value=HEALTHY),
+            mock.patch.object(FasterWhisperProvider, 'can_transcribe', return_value=True),
             mock.patch.object(FasterWhisperProvider, 'probe', return_value={'available': True, 'error': ''}),
+            mock.patch.object(TinyASRProvider, 'can_transcribe', return_value=False),
+            mock.patch.object(TinyASRProvider, 'probe', return_value={'available': False, 'error': 'включите TINYASR_ENABLED'}),
         ):
             rows = router.status()
-        self.assertEqual([r['name'] for r in rows], [LOCAL, 'faster-whisper'])
+        self.assertEqual([r['name'] for r in rows], [LOCAL, 'faster-whisper', 'tinyasr'])
         self.assertTrue(rows[1]['transcribe'])
+        self.assertFalse(rows[2]['transcribe'])
         self.assertNotIn('gemini', str(rows).lower())
 
     def test_no_external_fallback_on_local_failure(self):
@@ -212,11 +217,28 @@ class StatusTests(AITestCase):
         with (
             mock.patch.object(OllamaProvider, 'probe', return_value=HEALTHY),
             mock.patch.object(FasterWhisperProvider, 'can_transcribe', return_value=False),
+            mock.patch.object(TinyASRProvider, 'can_transcribe', return_value=False),
         ):
             data = self.client.get('/api/ai/status/').data
         self.assertNotIn('providers', data)
         self.assertTrue(data['chat_available'])
         self.assertFalse(data['transcribe_available'])
+        self.assertEqual(data['default_transcribe_provider'], 'faster-whisper')
+        self.assertEqual([p['name'] for p in data['transcribe_providers']], ['faster-whisper', 'tinyasr'])
+
+    def test_status_reports_transcribe_available_when_tinyasr_is_ready(self):
+        self.login(self.emp1)
+        with (
+            mock.patch.object(OllamaProvider, 'probe', return_value=HEALTHY),
+            mock.patch.object(FasterWhisperProvider, 'can_transcribe', return_value=False),
+            mock.patch.object(TinyASRProvider, 'can_transcribe', return_value=True),
+        ):
+            res = self.client.get('/api/ai/status/')
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.data['transcribe_available'])
+        by_name = {p['name']: p for p in res.data['transcribe_providers']}
+        self.assertFalse(by_name['faster-whisper']['available'])
+        self.assertTrue(by_name['tinyasr']['available'])
 
     def test_unavailable_ollama_is_reported(self):
         self.login(self.emp1)
@@ -234,10 +256,13 @@ class StatusTests(AITestCase):
 
 
 class TranscribeTests(AITestCase):
-    def send(self, data, name='speech.wav', language='ru'):
+    def send(self, data, name='speech.wav', language='ru', provider=None):
+        payload = {'audio': SimpleUploadedFile(name, data), 'language': language}
+        if provider is not None:
+            payload['provider'] = provider
         return self.client.post(
             '/api/ai/transcribe/',
-            {'audio': SimpleUploadedFile(name, data), 'language': language},
+            payload,
             format='multipart',
         )
 
@@ -257,6 +282,30 @@ class TranscribeTests(AITestCase):
         chat.assert_not_called()
 
         self.assertEqual(AIRequestLog.objects.get().provider, 'faster-whisper')
+
+    def test_speech_can_be_routed_to_tinyasr_for_uzbek(self):
+        self.login(self.emp1)
+        with (
+            mock.patch('assistant.providers.ollama.requests.post') as post,
+            mock.patch.object(OllamaProvider, 'chat') as chat,
+            mock.patch.object(TinyASRProvider, 'can_transcribe', return_value=True),
+            mock.patch.object(TinyASRProvider, 'transcribe', return_value='Salom dunyo') as transcribe,
+            mock.patch.object(FasterWhisperProvider, 'transcribe') as fw_transcribe,
+        ):
+            res = self.send(wav(), language='uz', provider='tinyasr')
+        self.assertEqual((res.status_code, res.data['text'], res.data['provider']),
+                         (200, 'Salom dunyo', 'tinyasr'))
+        transcribe.assert_called_once_with(wav(), language='uz')
+        fw_transcribe.assert_not_called()
+        post.assert_not_called()
+        chat.assert_not_called()
+        self.assertEqual(AIRequestLog.objects.get().provider, 'tinyasr')
+
+    def test_invalid_provider_is_rejected(self):
+        self.login(self.emp1)
+        response = self.send(wav(), provider='cloud-whisper')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('tinyasr', response.data['error'])
 
     def test_invalid_language_is_rejected(self):
         self.login(self.emp1)

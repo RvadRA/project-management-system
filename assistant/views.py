@@ -69,9 +69,21 @@ class StatusView(AIView):
 
     def get(self, request):
         providers = router.status()
+        transcribe_providers = [
+            {
+                'name': p['name'],
+                'title': p['title'],
+                'available': bool(p['transcribe']),
+                'error': '' if p['transcribe'] else (p.get('error') or p.get('hint') or ''),
+            }
+            for p in providers
+            if p['name'] in router.TRANSCRIBE_PROVIDER_NAMES
+        ]
         data = {
             'chat_available': any(p['chat'] and p.get('available') for p in providers),
-            'transcribe_available': any(p['transcribe'] for p in providers),
+            'transcribe_available': any(p['available'] for p in transcribe_providers),
+            'default_transcribe_provider': router.DEFAULT_TRANSCRIBE_PROVIDER,
+            'transcribe_providers': transcribe_providers,
             'max_record_seconds': MAX_RECORD_SECONDS,
             'max_audio_mb': settings.MAX_AUDIO_MB,
         }
@@ -102,7 +114,7 @@ class StatusView(AIView):
 
 
 class TranscribeView(AIView):
-    """Локальное распознавание речи: POST multipart, поля audio и language."""
+    """Локальное распознавание речи: POST multipart, поля audio, language и provider."""
     parser_classes = [MultiPartParser, FormParser]
 
     def post(self, request):
@@ -115,6 +127,12 @@ class TranscribeView(AIView):
                 {'error': 'Выберите автоопределение, русский, английский или узбекский язык.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        provider_name = str(request.data.get('provider') or router.DEFAULT_TRANSCRIBE_PROVIDER).strip().lower()
+        if provider_name not in router.TRANSCRIBE_PROVIDER_NAMES:
+            return Response(
+                {'error': 'Выберите faster-whisper или tinyasr для распознавания речи.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         if audio.size > settings.MAX_AUDIO_MB * 1024 * 1024:
             return Response({'error': f'Запись больше {settings.MAX_AUDIO_MB} МБ.'}, status=status.HTTP_400_BAD_REQUEST)
         data = audio.read()
@@ -125,7 +143,7 @@ class TranscribeView(AIView):
             return Response({'text': '', 'provider': None, 'silent': True})
         started = time.time()
         try:
-            text, provider = router.transcribe(data, language=language)
+            text, provider = router.transcribe(data, language=language, provider=provider_name)
         except router.AllProvidersFailed as failure:
             self.log('transcribe', '', started)
             return _failure_response(failure)
