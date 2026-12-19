@@ -101,6 +101,12 @@ class StaffingMLTrainer:
         clf = LogisticRegression(C=1.0, solver='lbfgs', max_iter=500)
         clf.fit(X_train, y_train)
 
+        # TASK C: Сохранение средних значений признаков для линейного SHAP-эквивалента
+        feature_means = {
+            code: round(float(np.mean(X_train[:, i])), 4)
+            for i, code in enumerate(cls.CRITERIA_CODES)
+        }
+
         # Оценка на тестовой выборке
         y_prob = clf.predict_proba(X_test)[:, 1]
         y_pred = clf.predict(X_test)
@@ -210,7 +216,7 @@ class StaffingMLTrainer:
                 initial_status,
                 sample_size,
                 json.dumps({"criteria": cls.CRITERIA_CODES}),
-                json.dumps({"penalty": "l2", "C": 1.0}),
+                json.dumps({"penalty": "l2", "C": 1.0, "feature_means": feature_means}),
                 actor,
                 f"Статистическая модель на базе {sample_size} завершенных задач. Gate: {'Passed' if gate_passed else 'Blocked'}"
             ])
@@ -356,3 +362,78 @@ class StaffingMLTrainer:
                 SELECT ai_staffing.set_model_status(%s, 'active', %s, 'Переключение версии пользователем');
             """, [model_version_id, actor])
         return True
+
+    @classmethod
+    def pending_examples_count(cls) -> int:
+        """
+        Число task_outcomes, у которых assessed_at позже training_finished_at
+        последнего успешного прогона (model_name='staffing_recommendation_model',
+        model_status IN ('active', 'approved')). Если прогонов нет — считать все исходы.
+        """
+        with connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT mtr.training_finished_at
+                FROM ai_staffing.model_versions mv
+                JOIN ai_staffing.model_training_runs mtr ON mtr.training_run_id = mv.training_run_id
+                WHERE mv.model_name = 'staffing_recommendation_model'
+                  AND mv.model_status IN ('active', 'approved')
+                ORDER BY mtr.training_finished_at DESC
+                LIMIT 1;
+            """)
+            row = cursor.fetchone()
+            if row and row[0]:
+                cursor.execute("""
+                    SELECT COUNT(*)
+                    FROM ai_staffing.task_outcomes
+                    WHERE assessed_at > %s;
+                """, [row[0]])
+            else:
+                cursor.execute("""
+                    SELECT COUNT(*)
+                    FROM ai_staffing.task_outcomes;
+                """)
+            return int(cursor.fetchone()[0])
+
+    @classmethod
+    def is_ready_to_train(cls, min_new: Optional[int] = None, min_total: int = 10) -> Tuple[bool, Dict[str, Any]]:
+        """
+        Проверяет готовность к переобучению:
+        - число новых исходов >= min_new (по умолчанию из настроек STAFFING_AUTO_TRAIN_MIN_NEW_OUTCOMES);
+        - общий размер выборки >= min_total;
+        - присутствуют оба целевых класса (0 и 1).
+        Возвращает (ready: bool, diagnostics: dict).
+        """
+        if min_new is None:
+            from django.conf import settings
+            min_new = getattr(settings, 'STAFFING_AUTO_TRAIN_MIN_NEW_OUTCOMES', 20)
+
+        pending_count = cls.pending_examples_count()
+        X, y, sample_size = cls.fetch_training_data()
+
+        unique_classes, counts = np.unique(y, return_counts=True) if len(y) > 0 else (np.array([]), np.array([]))
+        class_distribution = {int(k): int(v) for k, v in zip(unique_classes, counts)}
+        has_both_classes = len(unique_classes) >= 2
+        enough_total = sample_size >= min_total
+        enough_new = pending_count >= min_new
+
+        ready = bool(enough_total and enough_new and has_both_classes)
+        if not enough_total:
+            reason = "not_enough_total_data"
+        elif not has_both_classes:
+            reason = "single_class"
+        elif not enough_new:
+            reason = "not_enough_new_data"
+        else:
+            reason = "ready"
+
+        diagnostics = {
+            "ready": ready,
+            "reason": reason,
+            "pending_new_outcomes": pending_count,
+            "min_new_required": min_new,
+            "total_available_samples": sample_size,
+            "min_total_required": min_total,
+            "class_distribution": class_distribution,
+        }
+        return ready, diagnostics
+

@@ -40,24 +40,32 @@ def record_task_assignment_snapshot_on_assign(sender, instance, created, raw=Fal
 
     try:
         from matching.staffing_service import StaffingService
-        from django.db import connection
-        with connection.cursor() as cursor:
-            cursor.execute("""
-                SELECT 1 FROM ai_staffing.task_assignments ta
-                JOIN ai_staffing.task_assignment_snapshots tas ON tas.assignment_id = ta.assignment_id
-                JOIN ai_staffing.tasks t ON t.task_id = ta.task_id
-                JOIN ai_staffing.employees e ON e.employee_id = ta.employee_id
-                WHERE t.source_system = 'pms' AND t.external_id = %s
-                  AND e.source_system = 'pms' AND e.external_id = %s;
-            """, [str(instance.id), str(profile.id)])
-            if cursor.fetchone():
-                return  # Снимок на момент назначения уже сохранен
+        from django.db import connection, transaction
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute("""
+                    SELECT 1 FROM information_schema.tables 
+                    WHERE table_schema = 'ai_staffing' AND table_name = 'task_assignments';
+                """)
+                if not cursor.fetchone():
+                    return
 
-        StaffingService.record_assignment_with_snapshot(
-            task=instance,
-            profile=profile,
-            assigned_by="auto_signal"
-        )
+                cursor.execute("""
+                    SELECT 1 FROM ai_staffing.task_assignments ta
+                    JOIN ai_staffing.task_assignment_snapshots tas ON tas.assignment_id = ta.assignment_id
+                    JOIN ai_staffing.tasks t ON t.task_id = ta.task_id
+                    JOIN ai_staffing.employees e ON e.employee_id = ta.employee_id
+                    WHERE t.source_system = 'pms' AND t.external_id = %s
+                      AND e.source_system = 'pms' AND e.external_id = %s;
+                """, [str(instance.id), str(profile.id)])
+                if cursor.fetchone():
+                    return  # Снимок на момент назначения уже сохранен
+
+            StaffingService.record_assignment_with_snapshot(
+                task=instance,
+                profile=profile,
+                assigned_by="auto_signal"
+            )
     except Exception as exc:
         import logging
         logging.getLogger('ai').warning("Automatic snapshot creation via signal failed: %s", exc)

@@ -325,9 +325,13 @@ class MatchingViewSet(viewsets.ViewSet):
         from .ml_trainer import StaffingMLTrainer
         active_model = StaffingService.get_active_model()
         all_versions = StaffingMLTrainer.list_all_versions()
+        effort_model = StaffingService.get_active_model_by_name("staffing_effort_model")
+        deadline_model = StaffingService.get_active_model_by_name("staffing_deadline_model")
         return Response({
             'active_model': active_model,
-            'all_versions': all_versions
+            'all_versions': all_versions,
+            'effort_model': effort_model,
+            'deadline_model': deadline_model,
         })
 
     @action(detail=False, methods=['post'], url_path='staffing-train')
@@ -373,8 +377,33 @@ class MatchingViewSet(viewsets.ViewSet):
         except Exception as e:
             return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
+    @action(detail=False, methods=['post'], url_path='staffing-train-effort')
+    def train_effort_models(self, request):
+        """Запустить обучение моделей оценки трудозатрат и сроков (только Администратор / Staff)."""
+        if not (request.user and (request.user.is_staff or access.is_admin(request.user))):
+            return Response(
+                {'error': 'Запуск переобучения моделей трудозатрат и сроков доступен только администраторам.'},
+                status=status.HTTP_403_FORBIDDEN
+            )
+        from .effort_trainer import StaffingEffortTrainer
+        scope = request.data.get('scope', 'both')
+        if scope not in ('effort', 'deadline', 'both'):
+            return Response({'error': "scope must be 'effort', 'deadline', or 'both'"}, status=status.HTTP_400_BAD_REQUEST)
+        actor = request.user.username if request.user and request.user.is_authenticated else 'admin'
+        try:
+            result = StaffingEffortTrainer.train_new_version(
+                scope=scope,
+                auto_activate=True,
+                actor=actor
+            )
+            return Response(result, status=status.HTTP_200_OK)
+        except ValueError as e:
+            return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as e:
+            return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
     @action(detail=False, methods=['post'], url_path='staffing-recommend')
-    def recommend_for_task(self, request):
+    def staffing_recommend(self, request):
         """Сгенерировать рекомендацию с расчётом K, P, T, Q, A, D и зафиксировать снимки."""
         from .staffing_service import StaffingService
         from workflows.models import WorkflowTask

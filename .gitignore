@@ -84,6 +84,8 @@ dump.rdb
 .~*
 *.doc
 *.docx
+*.pdf
+*.txt
 
 # Mac
 .AppleDouble

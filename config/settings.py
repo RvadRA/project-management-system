@@ -277,10 +277,21 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'workflows.tasks.check_all_tasks_sla',
         'schedule': crontab(minute='*/30'), # Every 30 minutes
     },
+    'staffing-auto-retrain': {
+        'task': 'matching.tasks.auto_retrain_staffing',
+        'schedule': crontab(hour=3, minute=0), # Every night at 3:00
+    },
 }
 CELERY_RESULT_SERIALIZER = 'json'
 CELERY_TIMEZONE = TIME_ZONE
 CELERY_BEAT_SCHEDULER = 'django_celery_beat.schedulers:DatabaseScheduler'
+
+# ---------------------------------------------------------------------------
+# Staffing Auto Retraining Settings
+# ---------------------------------------------------------------------------
+STAFFING_AUTO_TRAIN_ENABLED = env_bool('STAFFING_AUTO_TRAIN_ENABLED', True)
+STAFFING_AUTO_TRAIN_MIN_NEW_OUTCOMES = int(os.environ.get('STAFFING_AUTO_TRAIN_MIN_NEW_OUTCOMES', '20'))
+STAFFING_AUTO_TRAIN_MIN_TOTAL = 10
 
 # ---------------------------------------------------------------------------
 # External Notifications

@@ -28,17 +28,28 @@ class StaffingService:
     """
 
     @classmethod
-    def get_active_model(cls) -> Dict[str, Any]:
-        """Получить текущую активную модель и её коэффициенты из ai_staffing."""
+    def get_active_model_by_name(cls, model_name: str) -> Optional[Dict[str, Any]]:
+        """Получить активную модель заданного типа (модуля) и её коэффициенты из ai_staffing."""
         with connection.cursor() as cursor:
             cursor.execute("""
-                SELECT model_version_id, model_name, version_label, model_type, algorithm, activated_at, sample_size
-                FROM ai_staffing.v_active_model
+                SELECT model_version_id, model_name, version_label, model_type, algorithm, activated_at, sample_size, hyperparameters
+                FROM ai_staffing.model_versions
+                WHERE model_status = 'active' AND model_name = %s
+                ORDER BY activated_at DESC NULLS LAST
                 LIMIT 1;
-            """)
+            """, [model_name])
             row = cursor.fetchone()
             if not row:
-                raise RuntimeError("В схеме ai_staffing нет активной модели. Запустите init_expert_model.py")
+                return None
+
+            hp = row[7]
+            if isinstance(hp, str):
+                try:
+                    hp = json.loads(hp)
+                except Exception:
+                    hp = {}
+            elif not isinstance(hp, dict):
+                hp = {}
 
             model_info = {
                 "model_version_id": str(row[0]),
@@ -48,6 +59,7 @@ class StaffingService:
                 "algorithm": row[4],
                 "activated_at": row[5].isoformat() if row[5] else None,
                 "sample_size": row[6],
+                "hyperparameters": hp,
                 "coefficients": {},
                 "intercept": 0.0,
             }
@@ -66,6 +78,247 @@ class StaffingService:
                     model_info["coefficients"][code] = fval
 
             return model_info
+
+    @classmethod
+    def get_active_model(cls) -> Dict[str, Any]:
+        """Получить текущую активную модель подбора (staffing_recommendation_model) и её коэффициенты."""
+        rec_model = cls.get_active_model_by_name("staffing_recommendation_model")
+        if rec_model:
+            return rec_model
+
+        # Fallback на v_active_model (если статус выставлен напрямую)
+        with connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT model_version_id, model_name, version_label, model_type, algorithm, activated_at, sample_size
+                FROM ai_staffing.v_active_model
+                LIMIT 1;
+            """)
+            row = cursor.fetchone()
+            if not row:
+                raise RuntimeError("В схеме ai_staffing нет активной модели. Запустите init_expert_model.py")
+
+            model_info = {
+                "model_version_id": str(row[0]),
+                "model_name": row[1],
+                "version_label": row[2],
+                "model_type": row[3],
+                "algorithm": row[4],
+                "activated_at": row[5].isoformat() if row[5] else None,
+                "sample_size": row[6],
+                "hyperparameters": {},
+                "coefficients": {},
+                "intercept": 0.0,
+            }
+
+            cursor.execute("""
+                SELECT criterion_code, coefficient_value, is_intercept
+                FROM ai_staffing.model_coefficients
+                WHERE model_version_id = %s;
+            """, [row[0]])
+
+            for code, val, is_intercept in cursor.fetchall():
+                fval = float(val)
+                if is_intercept or code == "intercept":
+                    model_info["intercept"] = fval
+                else:
+                    model_info["coefficients"][code] = fval
+
+            return model_info
+
+    @classmethod
+    def explain_contributions(
+        cls,
+        criteria: Dict[str, float],
+        model_info: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """
+        Вклад признаков (feature contributions, linear SHAP equivalent).
+        Формула для логистической регрессии z = beta_0 + sum(beta_i * x_i):
+          - базовое значение base_intercept = beta_0 + sum(beta_i * mean_x_i)
+          - вклад признака phi_i = beta_i * (x_i - mean_x_i)
+          - аддитивность: sum(phi_i) + base_intercept == z
+        Для expert-модели (z = sum(w_i * x_i)):
+          - phi_i = w_i * x_i
+          - base_intercept = intercept (обычно 0.0)
+          - sum(phi_i) + base_intercept == z
+        """
+        coeffs = model_info.get("coefficients", {})
+        intercept = float(model_info.get("intercept", 0.0))
+        mtype = model_info.get("model_type", "expert")
+        hyperparams = model_info.get("hyperparameters") or {}
+        feature_means = hyperparams.get("feature_means") or {}
+
+        contributions = {}
+        top_pos_candidates = []
+        top_neg_candidates = []
+
+        if mtype == "statistical":
+            base_intercept = intercept
+            sum_phi = 0.0
+            z = intercept
+
+            for code in ["K", "P", "T", "Q", "A", "D"]:
+                val = float(criteria.get(code, 0.0))
+                weight = float(coeffs.get(code, 0.0))
+                mean_val = float(feature_means.get(code, 0.5))
+
+                base_intercept += weight * mean_val
+                phi = weight * (val - mean_val)
+                sum_phi += phi
+                z += weight * val
+
+                if phi > 1e-4:
+                    direction = "positive"
+                    top_pos_candidates.append((code, phi))
+                elif phi < -1e-4:
+                    direction = "negative"
+                    top_neg_candidates.append((code, phi))
+                else:
+                    direction = "neutral"
+
+                contributions[code] = {
+                    "value": round(val, 4),
+                    "weight": round(weight, 4),
+                    "contribution": round(phi, 6),
+                    "direction": direction,
+                }
+
+            prob = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, z))))
+            base_intercept_rounded = round(base_intercept, 6)
+            logit_z_rounded = round(base_intercept_rounded + sum(c["contribution"] for c in contributions.values()), 6)
+        else:
+            base_intercept = intercept
+            z = intercept
+            for code in ["K", "P", "T", "Q", "A", "D"]:
+                val = float(criteria.get(code, 0.0))
+                weight = float(coeffs.get(code, 0.15))
+                phi = weight * val
+                z += phi
+
+                if phi > 1e-4:
+                    direction = "positive"
+                    top_pos_candidates.append((code, phi))
+                elif phi < -1e-4:
+                    direction = "negative"
+                    top_neg_candidates.append((code, phi))
+                else:
+                    direction = "neutral"
+
+                contributions[code] = {
+                    "value": round(val, 4),
+                    "weight": round(weight, 4),
+                    "contribution": round(phi, 6),
+                    "direction": direction,
+                }
+
+            prob = max(0.0, min(1.0, z))
+            base_intercept_rounded = round(base_intercept, 6)
+            logit_z_rounded = round(base_intercept_rounded + sum(c["contribution"] for c in contributions.values()), 6)
+
+        top_pos_candidates.sort(key=lambda x: x[1], reverse=True)
+        top_neg_candidates.sort(key=lambda x: x[1])
+
+        return {
+            "base_intercept": base_intercept_rounded,
+            "contributions": contributions,
+            "logit_z": logit_z_rounded,
+            "predicted_probability": round(prob, 4),
+            "top_positive": [item[0] for item in top_pos_candidates[:2]],
+            "top_negative": [item[0] for item in top_neg_candidates[:2]],
+        }
+
+    @classmethod
+    def predict_effort(
+        cls,
+        criteria: Dict[str, float],
+        planned_hours: Optional[float]
+    ) -> Dict[str, Any]:
+        """
+        Прогноз ожидаемых трудозатрат на основе staffing_effort_model
+        или эвристического fallback при её отсутствии.
+        """
+        if planned_hours is None or float(planned_hours) <= 0:
+            return {
+                "predicted_effort_hours": None,
+                "effort_ratio": None,
+                "effort_risk_pct": 0.0,
+                "model_version": None,
+            }
+
+        planned = float(planned_hours)
+        effort_model = cls.get_active_model_by_name("staffing_effort_model")
+
+        if effort_model:
+            coeffs = effort_model.get("coefficients", {})
+            intercept = float(effort_model.get("intercept", 0.0))
+            log_planned = math.log(max(planned, 0.5))
+
+            feat_map = {
+                "K": float(criteria.get("K", 0.5)),
+                "P": float(criteria.get("P", 0.5)),
+                "T": float(criteria.get("T", 0.5)),
+                "Q": float(criteria.get("Q", 0.5)),
+                "A": float(criteria.get("A", 0.5)),
+                "D": float(criteria.get("D", 0.5)),
+                "log_planned": log_planned,
+            }
+            log_ratio = intercept
+            for feat_name, feat_val in feat_map.items():
+                log_ratio += float(coeffs.get(feat_name, 0.0)) * feat_val
+
+            ratio = math.exp(max(-3.0, min(3.0, log_ratio)))
+            predicted_hours = planned * ratio
+            predicted_hours = max(0.5, min(predicted_hours, planned * 5.0))
+            ratio = predicted_hours / planned
+            risk_pct = max(0.0, (ratio - 1.0) * 100.0)
+
+            return {
+                "predicted_effort_hours": round(predicted_hours, 1),
+                "effort_ratio": round(ratio, 2),
+                "effort_risk_pct": round(risk_pct, 1),
+                "model_version": effort_model.get("version_label"),
+            }
+        else:
+            d_val = float(criteria.get("D", 0.6))
+            predicted_hours = planned * (1.3 - 0.4 * d_val)
+            predicted_hours = max(0.5, min(predicted_hours, planned * 5.0))
+            ratio = predicted_hours / planned
+            risk_pct = max(0.0, (ratio - 1.0) * 100.0)
+
+            return {
+                "predicted_effort_hours": round(predicted_hours, 1),
+                "effort_ratio": round(ratio, 2),
+                "effort_risk_pct": round(risk_pct, 1),
+                "model_version": None,
+            }
+
+    @classmethod
+    def predict_deadline(cls, criteria: Dict[str, float]) -> Dict[str, Any]:
+        """
+        Прогноз вероятности выполнения в срок на основе staffing_deadline_model
+        или эвристического fallback при её отсутствии.
+        """
+        deadline_model = cls.get_active_model_by_name("staffing_deadline_model")
+
+        if deadline_model:
+            coeffs = deadline_model.get("coefficients", {})
+            intercept = float(deadline_model.get("intercept", 0.0))
+            z = intercept
+            for c in ["K", "P", "T", "Q", "A", "D"]:
+                z += float(coeffs.get(c, 0.0)) * float(criteria.get(c, 0.5))
+
+            p = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, z))))
+            return {
+                "on_time_probability": round(p, 4),
+                "model_version": deadline_model.get("version_label"),
+            }
+        else:
+            p = 0.5 * float(criteria.get("D", 0.6)) + 0.5 * float(criteria.get("A", 0.5))
+            p = max(0.0, min(1.0, p))
+            return {
+                "on_time_probability": round(p, 4),
+                "model_version": None,
+            }
 
     @classmethod
     def sync_employee(cls, profile: EmployeeProfile) -> str:
@@ -345,6 +598,7 @@ class StaffingService:
         """
         model_info = cls.get_active_model()
         task_uuid = cls.sync_task(task)
+        planned_hours = float(getattr(task, 'estimated_hours', None) or (task.get('estimated_hours') if isinstance(task, dict) else 8.0) or 8.0)
 
         if candidate_profiles is None:
             candidate_profiles = list(EmployeeProfile.objects.select_related('user').all())
@@ -354,6 +608,9 @@ class StaffingService:
             emp_uuid = cls.sync_employee(prof)
             crit = cls.calculate_criteria(prof, task, required_skills)
             score, prob = cls.score_candidate(crit, model_info)
+            contrib_info = cls.explain_contributions(crit, model_info)
+            effort_info = cls.predict_effort(crit, planned_hours)
+            deadline_info = cls.predict_deadline(crit)
 
             # Генерация обоснования
             strengths = []
@@ -389,7 +646,16 @@ class StaffingService:
                 "exclusion_reason": "Критическая перегрузка" if crit["A"] <= 0.05 else None,
                 "strengths": strengths,
                 "risks": risks,
-                "explanation": explanation
+                "explanation": explanation,
+                "contributions": contrib_info["contributions"],
+                "top_factors": {
+                    "positive": contrib_info["top_positive"],
+                    "negative": contrib_info["top_negative"],
+                },
+                "predicted_effort_hours": effort_info["predicted_effort_hours"],
+                "effort_ratio": effort_info["effort_ratio"],
+                "effort_risk_pct": effort_info["effort_risk_pct"],
+                "on_time_probability": deadline_info["on_time_probability"],
             })
 
         # Ранжирование по баллу
@@ -485,7 +751,13 @@ class StaffingService:
                     "criteria": c["criteria"],
                     "strengths": c["strengths"],
                     "risks": c["risks"],
-                    "explanation": c["explanation"]
+                    "explanation": c["explanation"],
+                    "contributions": c["contributions"],
+                    "top_factors": c["top_factors"],
+                    "predicted_effort_hours": c["predicted_effort_hours"],
+                    "effort_ratio": c["effort_ratio"],
+                    "effort_risk_pct": c["effort_risk_pct"],
+                    "on_time_probability": c["on_time_probability"],
                 }
                 for c in candidates_data[:5]
             ]
