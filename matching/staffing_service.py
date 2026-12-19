@@ -473,6 +473,35 @@ class StaffingService:
         emp_skills = list(profile.employee_skills.select_related('skill').all())
         user_skills = {es.skill.name.lower(): es.level for es in emp_skills}
         user_skill_ids = {es.skill_id: es.level for es in emp_skills}
+        skill_decay = {}
+        ref_day = as_of.date() if as_of is not None else datetime.date.today()
+        for es in emp_skills:
+            if getattr(es, 'last_used_at', None):
+                days_ago = max(0, (ref_day - es.last_used_at).days)
+                gamma = max(0.7, math.exp(-days_ago / 730.0))
+                skill_decay[es.skill.name.lower()] = gamma
+                skill_decay[es.skill_id] = gamma
+
+        used_skill_history = False
+        if as_of is not None:
+            from .models import EmployeeSkillHistory
+            hist_rows = list(
+                EmployeeSkillHistory.objects.filter(employee=profile, recorded_at__lte=as_of)
+                .select_related('skill')
+                .order_by('skill_id', '-recorded_at', '-id')
+            )
+            if hist_rows:
+                used_skill_history = True
+                seen_sids = set()
+                user_skills = {}
+                user_skill_ids = {}
+                for hr in hist_rows:
+                    if hr.skill_id in seen_sids:
+                        continue
+                    seen_sids.add(hr.skill_id)
+                    user_skills[hr.skill.name.lower()] = hr.level
+                    user_skill_ids[hr.skill_id] = hr.level
+
         k_matched: List[str] = []
         k_below_minimum: List[str] = []
         k_missing: List[str] = []
@@ -487,15 +516,16 @@ class StaffingService:
                 min_lvl = max(1, min(5, int(req.get("min_level", 2) or 2)))
                 pref_lvl = max(min_lvl, min(5, int(req.get("preferred_level", 3) or 3)))
                 user_lvl = user_skill_ids.get(sid) if sid in user_skill_ids else user_skills.get(sname, 0)
+                gamma = skill_decay.get(sid, skill_decay.get(sname, 1.0))
                 if not user_lvl:
                     scores.append(0.0)
                     k_missing.append(label)
                 elif user_lvl < min_lvl:
-                    scores.append(0.5 * (user_lvl / min_lvl))
+                    scores.append(0.5 * (user_lvl / min_lvl) * gamma)
                     k_below_minimum.append(f"{label} ({user_lvl} из {min_lvl})")
                 else:
                     # Совпадает с scoring.py: минимум = 0.5, остаток по близости к preferred_level
-                    scores.append(0.5 + 0.5 * min(user_lvl / pref_lvl, 1.0))
+                    scores.append((0.5 + 0.5 * min(user_lvl / pref_lvl, 1.0)) * gamma)
                     k_matched.append(f"{label} ({user_lvl})")
             k_score = sum(scores) / len(scores) if scores else 0.5
         else:
@@ -507,7 +537,7 @@ class StaffingService:
             else:
                 k_score = 0.3
                 data_gaps.append("Навыки не заполнены")
-        if as_of is not None:
+        if as_of is not None and not used_skill_history:
             data_gaps.append("История уровней навыков на as_of не хранится (использован текущий профиль)")
 
         # 2. Критерий P (Опыт в проекте и домене)
@@ -727,12 +757,48 @@ class StaffingService:
         return round(score, 4), round(prob, 4)
 
     @classmethod
+    def _fetch_related_docs(
+        cls,
+        task: WorkflowTask,
+        user: Any = None,
+        limit: int = 3,
+    ) -> List[Dict[str, Any]]:
+        """
+        Подтягивает релевантные материалы из базы знаний (RAG) по названию и описанию задачи.
+        При недоступности Ollama/БЗ возвращает пустой список без сбоя подбора.
+        """
+        try:
+            project = getattr(getattr(task, "process", None), "project", None)
+            effective_user = user or getattr(project, "owner", None) or getattr(task, "assignee", None)
+            if effective_user is None:
+                return []
+            query_parts = [getattr(task, "name", "") or "", getattr(task, "description", "") or ""]
+            query = " ".join(p.strip() for p in query_parts if p and p.strip())[:500]
+            if not query:
+                return []
+            from assistant.services import search_materials
+            hits = search_materials(effective_user, query, limit=limit)
+            return [
+                {
+                    "id": getattr(mat, "id", None),
+                    "title": getattr(mat, "title", ""),
+                    "project_id": getattr(mat, "project_id", None),
+                    "snippet": (body or "")[:240],
+                }
+                for mat, body in (hits or [])
+            ]
+        except Exception:
+            return []
+
+    @classmethod
     def generate_task_recommendation(
         cls,
         task: WorkflowTask,
         required_skills: Optional[List[Dict[str, Any]]] = None,
         candidate_profiles: Optional[List[EmployeeProfile]] = None,
         apply_filters: bool = True,
+        user: Any = None,
+        task_analysis_meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Генерирует рекомендацию подбора для задачи с едиными жёсткими фильтрами
@@ -865,6 +931,8 @@ class StaffingService:
             c["rank_position"] = idx
 
         # Запись в ai_staffing
+        related_docs = cls._fetch_related_docs(task, user=user)
+        analysis_meta = task_analysis_meta or {}
         with connection.cursor() as cursor:
             cursor.execute("""
                 INSERT INTO ai_staffing.task_recommendations (
@@ -881,6 +949,10 @@ class StaffingService:
                     "task_type": task.task_type,
                     "complexity": task.risk_level,
                     "required_skills": required_skills or [],
+                    "skill_sources": analysis_meta.get("skill_sources", []),
+                    "analysis_model": analysis_meta.get("model_name"),
+                    "prompt_version": analysis_meta.get("prompt_version"),
+                    "related_docs": related_docs,
                     "predictions": {
                         c["employee_uuid"]: {
                             "contributions": c["contributions"],
@@ -954,6 +1026,7 @@ class StaffingService:
             "coefficients": model_info["coefficients"],
             "intercept": model_info.get("intercept", 0.0),
             "competence_filter_applied": bool(apply_filters and required_skills),
+            "related_docs": related_docs,
             "total_considered": len(candidates_data),
             "eligible_count": len(eligible_list),
             "excluded_count": len(excluded_list),

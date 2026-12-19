@@ -66,6 +66,7 @@ htmlcov/
 
 # Matching experiment outputs
 /experiments/results/
+catboost_info/
 
 # Celery
 celerybeat-schedule

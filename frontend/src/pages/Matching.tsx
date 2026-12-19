@@ -933,6 +933,7 @@ export default function Matching() {
                             competenceFilterApplied: staffingMeta?.competence_filter_applied ?? competenceFilterApplied,
                             availabilityKnown: c.workload_known,
                             currentWorkloadPercent: emp.current_workload_percentage,
+                            periodAvailabilityPercent: Math.round((c.criteria?.A ?? 0) * 100),
                             candidateId: c.candidate_id,
                           });
                         }}

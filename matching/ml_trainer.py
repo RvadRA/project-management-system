@@ -156,13 +156,28 @@ class StaffingMLTrainer:
         return X, y, len(rows), meta
 
     @classmethod
-    def fetch_training_data(cls) -> Tuple[np.ndarray, np.ndarray, int]:
+    def default_schema_version(cls) -> Optional[str]:
+        """Возвращает 'v2.0-asof', если в БД есть чистые исторические снимки, иначе None."""
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT 1 FROM ai_staffing.task_assignment_snapshots "
+                    "WHERE feature_schema_version = 'v2.0-asof' LIMIT 1;"
+                )
+                return "v2.0-asof" if cursor.fetchone() else None
+        except Exception:
+            return None
+
+    @classmethod
+    def fetch_training_data(cls, feature_schema_version: Optional[str] = None) -> Tuple[np.ndarray, np.ndarray, int]:
         """
         Извлекает выборку (X, y) из связки снимков характеристик и результатов выполнения.
         Гарантирует строгое соответствие: снимок сотрудника E на задачу T сопоставляется
         только с результатом выполнения этой же задачи этим же сотрудником E.
         """
-        X, y, n, _meta = cls.fetch_training_data_with_meta()
+        if feature_schema_version is None:
+            feature_schema_version = cls.default_schema_version()
+        X, y, n, _meta = cls.fetch_training_data_with_meta(feature_schema_version=feature_schema_version)
         return X, y, n
 
     @classmethod

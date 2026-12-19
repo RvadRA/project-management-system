@@ -620,3 +620,95 @@ class HistoricalSnapshotLeakageTestCase(TestCase):
         self.assertTrue(meta_early['deadline']['is_prior'])
         self.assertEqual(meta_early['task_type']['similar_done'], 0)
         self.assertFalse(meta_early['project']['in_project'])
+
+    def test_skill_history_and_recency_decay(self):
+        import datetime
+        from matching.models import Skill, EmployeeSkill, EmployeeSkillHistory
+
+        skill = Skill.objects.create(name='FastAPI', category='Backend')
+        es = EmployeeSkill.objects.create(
+            employee=self.profile,
+            skill=skill,
+            level=2,
+            assessment_source='manager',
+            last_used_at=datetime.date(2025, 2, 1),
+        )
+        # Сдвигаем дату записи истории на 2025-02-01 (до as_of = 2025-03-01)
+        EmployeeSkillHistory.objects.filter(employee=self.profile, skill=skill).update(
+            recorded_at=datetime.datetime(2025, 2, 1, 10, 0, tzinfo=self.tz)
+        )
+        # Повышаем текущий уровень до 5 ПОСЛЕ as_of
+        es.level = 5
+        es.save()
+        EmployeeSkillHistory.objects.filter(employee=self.profile, skill=skill, level=5).update(
+            recorded_at=datetime.datetime(2025, 4, 1, 10, 0, tzinfo=self.tz)
+        )
+
+        req = [{'skill_id': skill.id, 'name': 'FastAPI', 'min_level': 2, 'preferred_level': 4}]
+        crit, meta = self.StaffingService.calculate_criteria_with_meta(
+            self.profile, self.target_task, required_skills=req, as_of=self.as_of, exclude_task_id=self.target_task.id,
+        )
+        # Должен взяться исторический уровень 2 (а не текущий 5)
+        self.assertIn('FastAPI (2)', meta['competence']['matched'])
+        self.assertLess(crit['K'], 0.8)
+        self.assertNotIn('История уровней навыков на as_of не хранится (использован текущий профиль)', meta['data_gaps'])
+
+
+class TaskAnalysisAndRagTestCase(TestCase):
+    """Проверка JSON Schema, skill_sources в analyse_task и graceful fallback для RAG."""
+
+    def test_analyse_task_retry_and_skill_sources(self):
+        import json
+        from matching import ai
+        from matching.models import Skill
+
+        Skill.objects.get_or_create(name='FastAPI', defaults={'category': 'Backend'})
+        Skill.objects.get_or_create(name='PostgreSQL', defaults={'category': 'Database'})
+
+        fake_task = type('FakeTask', (), {
+            'name': 'API на FastAPI',
+            'description': 'Разработать API с хранением в PostgreSQL',
+            'workflow_id': None,
+            'workflow': None,
+            'linked_wbs_task': None,
+        })()
+
+        bad_json = '{"summary": "broken"'
+        good_json = json.dumps({
+            'skills': ['FastAPI', 'PostgreSQL'],
+            'task_type': 'backend',
+            'complexity': 'medium',
+            'summary': 'Нужен FastAPI и PostgreSQL',
+        })
+        with patch.object(ai, '_post', side_effect=[
+            {'message': {'content': bad_json}},
+            {'message': {'content': good_json}},
+        ]) as mock_post:
+            res = ai.analyse_task(fake_task)
+            self.assertEqual(mock_post.call_count, 2)
+            self.assertEqual(res['prompt_version'], ai.TASK_ANALYSIS_PROMPT_VERSION)
+            self.assertEqual(res['skills'], ['FastAPI', 'PostgreSQL'])
+            self.assertIn('skill_sources', res)
+            self.assertEqual(res['skill_sources'].get('FastAPI'), ['task.name'])
+            self.assertEqual(res['skill_sources'].get('PostgreSQL'), ['task.description'])
+
+    def test_fetch_related_docs_graceful_fallback(self):
+        from matching.staffing_service import StaffingService
+
+        fake_task = type('FakeTask', (), {
+            'name': 'Backend API',
+            'description': 'REST endpoints',
+            'process': type('Proc', (), {'project': type('Proj', (), {'owner': object()})()})(),
+        })()
+
+        with patch('assistant.services.search_materials', side_effect=RuntimeError('ollama down')):
+            docs = StaffingService._fetch_related_docs(fake_task)
+            self.assertEqual(docs, [])
+
+        fake_mat = type('Mat', (), {'id': 7, 'title': 'API Guide', 'project_id': 1})()
+        with patch('assistant.services.search_materials', return_value=[(fake_mat, 'Руководство по REST')]):
+            docs = StaffingService._fetch_related_docs(fake_task)
+            self.assertEqual(len(docs), 1)
+            self.assertEqual(docs[0]['id'], 7)
+            self.assertEqual(docs[0]['title'], 'API Guide')
+

@@ -33,10 +33,10 @@ export default function AssignmentConfirmDialog({ request, submitting, onCancel,
       onClick={() => { if (!submitting) onCancel(); }}
     >
       <div
-        className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-lg shadow-2xl"
+        className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-lg max-h-[90vh] flex flex-col shadow-2xl overflow-hidden"
         onClick={event => event.stopPropagation()}
       >
-        <div className="flex items-start justify-between gap-4 p-5 border-b border-slate-800">
+        <div className="flex items-start justify-between gap-4 p-5 border-b border-slate-800 flex-shrink-0">
           <div>
             <h2 id="assignment-confirm-title" className="text-lg font-bold text-white">
               Подтвердить назначение
@@ -56,7 +56,7 @@ export default function AssignmentConfirmDialog({ request, submitting, onCancel,
           </button>
         </div>
 
-        <div className="p-5 space-y-4">
+        <div className="p-5 space-y-4 overflow-y-auto min-h-0 flex-1">
           <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
             <div className="sm:col-span-2 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
               <dt className="text-[10px] uppercase tracking-wider text-slate-500 mb-1">Сотрудник</dt>
@@ -92,11 +92,28 @@ export default function AssignmentConfirmDialog({ request, submitting, onCancel,
               </dd>
             </div>
             <div>
-              <dt className="text-[10px] uppercase tracking-wider text-slate-500 mb-1">Текущая загрузка</dt>
+              <dt className="text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+                {request.periodAvailabilityPercent != null ? 'Доступность за период' : 'Текущая загрузка (сегодня)'}
+              </dt>
               <dd className="text-slate-200 font-medium">
-                {request.currentWorkloadPercent != null ? `${request.currentWorkloadPercent}%` : 'н/д'}
+                {request.periodAvailabilityPercent != null ? (
+                  <>
+                    <span className={request.periodAvailabilityPercent <= 0 ? 'text-rose-400 font-bold' : 'text-emerald-300'}>
+                      {request.periodAvailabilityPercent}% свободно
+                    </span>
+                    {request.currentWorkloadPercent != null && (
+                      <span className="text-[10px] text-slate-400 ml-1.5">
+                        (сегодня: {request.currentWorkloadPercent}%)
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    {request.currentWorkloadPercent != null ? `${request.currentWorkloadPercent}%` : 'н/д'}
+                  </>
+                )}
                 {request.availabilityKnown === false && (
-                  <span className="text-[10px] text-amber-300 ml-1">(не подтверждена)</span>
+                  <span className="text-[10px] text-amber-300 ml-1">(за период не подтверждена)</span>
                 )}
               </dd>
             </div>
@@ -238,6 +255,20 @@ export default function AssignmentConfirmDialog({ request, submitting, onCancel,
             </div>
           )}
 
+          {(request.periodAvailabilityPercent != null
+            ? request.periodAvailabilityPercent <= 0
+            : (request.currentWorkloadPercent ?? 0) >= 100) && (
+            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+              <p className="flex items-start gap-2">
+                <AlertTriangle size={14} className="flex-shrink-0 mt-0.5 text-rose-400" />
+                <span>
+                  Сотрудник полностью загружен (0% свободного времени). Назначение возможно только при
+                  сознательном перераспределении текущих задач.
+                </span>
+              </p>
+            </div>
+          )}
+
           <p className="text-[11px] text-slate-500 leading-relaxed">
             После подтверждения назначение будет сохранено в базе данных (для режима AI Staffing
             дополнительно фиксируется снимок признаков в <code className="text-slate-400">ai_staffing</code>).
@@ -245,7 +276,7 @@ export default function AssignmentConfirmDialog({ request, submitting, onCancel,
           </p>
         </div>
 
-        <div className="flex items-center justify-end gap-2 p-4 border-t border-slate-800">
+        <div className="flex items-center justify-end gap-2 p-4 border-t border-slate-800 flex-shrink-0">
           <button
             type="button"
             onClick={onCancel}

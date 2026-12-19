@@ -123,6 +123,7 @@ export interface AssignmentRequest {
   competenceFilterApplied?: boolean;
   availabilityKnown?: boolean;
   currentWorkloadPercent?: number;
+  periodAvailabilityPercent?: number;
   decisionReason?: string;
   candidateId?: string;
 }

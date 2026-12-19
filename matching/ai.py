@@ -576,8 +576,38 @@ def explain_candidate(task, requirements, candidate, semantic_similarity=None, t
     return _validate_explanation(result, facts)
 
 
+TASK_ANALYSIS_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'skills': {'type': 'array', 'items': {'type': 'string'}},
+        'task_type': {'type': 'string'},
+        'complexity': {'type': 'string', 'enum': ['low', 'medium', 'high']},
+        'summary': {'type': 'string'},
+    },
+    'required': ['skills', 'task_type', 'complexity', 'summary'],
+}
+TASK_ANALYSIS_PROMPT_VERSION = 'task-analysis-v2'
+
+
+def _skill_sources(task, skill_names):
+    """Определяет точный источник каждого извлечённого навыка в задаче."""
+    wbs = getattr(task, 'linked_wbs_task', None)
+    fields = [
+        ('task.name', getattr(task, 'name', '') or ''),
+        ('task.description', getattr(task, 'description', '') or ''),
+        ('workflow.name', task.workflow.name if getattr(task, 'workflow_id', None) and getattr(task, 'workflow', None) else ''),
+        ('wbs.name', getattr(wbs, 'name', '') if wbs else ''),
+        ('wbs.description', getattr(wbs, 'description', '') if wbs else ''),
+    ]
+    sources = {}
+    for sname in skill_names:
+        matched_fields = [fname for fname, fval in fields if _skill_mentioned(sname, fval)]
+        sources[sname] = matched_fields or ['catalog_text']
+    return sources
+
+
 def analyse_task(task, timeout=None):
-    """Return schema-validated task facts; ungrounded skills are discarded."""
+    """Return schema-validated task facts with source attribution; ungrounded skills are discarded."""
     known = list(Skill.objects.values_list('name', flat=True))
     source_text = task_source_text(task)
     prompt = (
@@ -588,18 +618,30 @@ def analyse_task(task, timeout=None):
         'a generic task title.\nTask context:\n'
         f'{source_text or "(empty)"}'
     )
-    data = _post('/api/chat', {
-        'model': settings.OLLAMA_CHAT_MODEL, 'stream': False, 'format': 'json',
-        # Qwen3's hidden reasoning is unnecessary for schema extraction and can
-        # make a small local GPU miss the request deadline.
-        'think': False, 'keep_alive': settings.OLLAMA_KEEP_ALIVE,
-        'options': _chat_options(),
-        'messages': [{'role': 'user', 'content': prompt}],
-    }, timeout=timeout)
-    try:
-        result = json.loads(data['message']['content'])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise OllamaUnavailable('Ollama returned invalid task-analysis JSON.') from exc
+    result = None
+    last_exc = None
+    for attempt in range(2):
+        data = _post('/api/chat', {
+            'model': settings.OLLAMA_CHAT_MODEL,
+            'stream': False,
+            'format': TASK_ANALYSIS_SCHEMA,
+            'think': False,
+            'keep_alive': settings.OLLAMA_KEEP_ALIVE,
+            'options': _chat_options(),
+            'messages': [{'role': 'user', 'content': prompt}],
+        }, timeout=timeout)
+        try:
+            parsed = json.loads(data['message']['content'])
+            if isinstance(parsed, dict) and isinstance(parsed.get('skills', []), list):
+                result = parsed
+                break
+        except (KeyError, TypeError, ValueError) as exc:
+            last_exc = exc
+            if attempt == 0:
+                continue
+    if result is None:
+        raise OllamaUnavailable('Ollama returned invalid task-analysis JSON.') from last_exc
+
     catalog = {name.lower(): name for name in known}
     skills = [
         catalog[name.lower()]
@@ -618,6 +660,9 @@ def analyse_task(task, timeout=None):
     return {
         'skills': skills,
         'skills_source': skills_source,
+        'skill_sources': _skill_sources(task, skills),
+        'model_name': settings.OLLAMA_CHAT_MODEL,
+        'prompt_version': TASK_ANALYSIS_PROMPT_VERSION,
         'task_type': str(result.get('task_type') or task.task_type)[:80],
         'complexity': str(result.get('complexity') or 'medium').lower() if str(result.get('complexity') or '').lower() in ('low', 'medium', 'high') else 'medium',
         'summary': str(result.get('summary') or task.name)[:1000],

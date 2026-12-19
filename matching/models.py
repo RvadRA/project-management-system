@@ -70,16 +70,62 @@ class EmployeeSkill(models.Model):
         (4, 'Продвинутый'),
         (5, 'Эксперт'),
     ]
+    SOURCE_CHOICES = [
+        ('self', 'Самооценка'),
+        ('manager', 'Оценка руководителя'),
+        ('task_evidence', 'Подтверждено задачами'),
+    ]
     employee = models.ForeignKey(EmployeeProfile, on_delete=models.CASCADE, related_name='employee_skills')
     skill = models.ForeignKey(Skill, on_delete=models.CASCADE)
     level = models.IntegerField(choices=LEVEL_CHOICES, default=1)
     years_experience = models.FloatField(default=0)
+    last_used_at = models.DateField(null=True, blank=True)
+    assessment_source = models.CharField(max_length=32, choices=SOURCE_CHOICES, default='self')
 
     class Meta:
         unique_together = ('employee', 'skill')
 
+    def save(self, *args, **kwargs):
+        prev_level = None
+        if self.pk:
+            prev_level = (
+                EmployeeSkill.objects.filter(pk=self.pk).values_list('level', flat=True).first()
+            )
+        super().save(*args, **kwargs)
+        if prev_level is None or prev_level != self.level:
+            EmployeeSkillHistory.objects.create(
+                employee=self.employee,
+                skill=self.skill,
+                level=self.level,
+                years_experience=self.years_experience,
+                assessment_source=self.assessment_source,
+                last_used_at=self.last_used_at,
+                change_reason='created' if prev_level is None else f'level {prev_level}->{self.level}',
+            )
+
     def __str__(self):
         return f"{self.employee} — {self.skill.name} (lvl {self.level})"
+
+
+class EmployeeSkillHistory(models.Model):
+    """Исторический журнал изменения уровня навыков сотрудника для расчётов as_of."""
+    employee = models.ForeignKey(EmployeeProfile, on_delete=models.CASCADE, related_name='skill_history')
+    skill = models.ForeignKey(Skill, on_delete=models.CASCADE)
+    level = models.IntegerField(default=1)
+    years_experience = models.FloatField(default=0)
+    assessment_source = models.CharField(max_length=32, default='self')
+    last_used_at = models.DateField(null=True, blank=True)
+    change_reason = models.CharField(max_length=120, blank=True)
+    recorded_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ['-recorded_at', '-id']
+        indexes = [
+            models.Index(fields=['employee', 'skill', 'recorded_at']),
+        ]
+
+    def __str__(self):
+        return f"{self.employee} · {self.skill.name} lvl={self.level} @ {self.recorded_at:%Y-%m-%d}"
 
 
 class WorkloadEntry(models.Model):
