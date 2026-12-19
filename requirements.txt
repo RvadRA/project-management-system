@@ -16,3 +16,5 @@ faster-whisper==1.1.1
 av>=11,<19
 numpy==2.5.4
 scikit-learn==1.9.1
+# Опционально (для экспериментов GBDT/SHAP; без пакета используется HistGradientBoostingClassifier):
+# catboost==1.2.10

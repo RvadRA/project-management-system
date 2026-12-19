@@ -1567,11 +1567,16 @@ export default function Workflows() {
           task={acceptingTask}
           isOpen={!!acceptingTask}
           onClose={() => setAcceptingTask(null)}
-          onSuccess={async () => {
+          onSuccess={async (accepted, comment) => {
             try {
-              await approveTask(acceptingTask.id);
-              toast.success('Задача утверждена и результаты зафиксированы в AI-модели!');
-            } catch (err: any) {
+              if (accepted) {
+                await approveTask(acceptingTask.id);
+                toast.success('Задача утверждена и результаты зафиксированы в AI-модели!');
+              } else {
+                await rejectTask(acceptingTask.id, comment || reviewComment.trim());
+                toast.success('Задача возвращена на доработку и исход зафиксирован в AI-модели!');
+              }
+            } catch (err: unknown) {
               console.error(err);
             }
             setAcceptingTask(null);

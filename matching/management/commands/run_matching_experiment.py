@@ -17,7 +17,7 @@ class Command(BaseCommand):
         )
         parser.add_argument(
             "--methods", default="rule,embedding,hybrid,random,popularity",
-            help="Comma-separated methods: rule, embedding, hybrid, random, popularity, direct_llm.",
+            help="Comma-separated methods: rule, embedding, hybrid, random, popularity, ml_logreg, direct_llm.",
         )
         parser.add_argument("--limit", type=int, default=None,
                             help="Deterministic task sample size; omit for all tasks.")

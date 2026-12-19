@@ -6,33 +6,71 @@ const api = axios.create({
   baseURL: API_BASE_URL,
 });
 
-// Request interceptor for JWT
-api.interceptors.request.use((config) => {
-  const token = localStorage.getItem('access_token');
-  if (token) {
-    config.headers.Authorization = `Bearer ${token}`;
+// Проверка срока действия JWT (без криптографии): позволяет обновить access-токен
+// один раз ДО отправки пачки параллельных запросов и избежать шторма 401 в консоли.
+function isJwtExpiringSoon(token: string, skewSeconds = 15): boolean {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return false;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=');
+    const payload = JSON.parse(atob(padded)) as { exp?: number };
+    if (typeof payload.exp !== 'number') return false;
+    return payload.exp * 1000 <= Date.now() + skewSeconds * 1000;
+  } catch {
+    return false;
   }
-  return config;
-});
+}
 
-// Использованный refresh-токен сервер сразу аннулирует, поэтому обновление должно идти
-// одним запросом: все параллельные запросы, получившие 401, ждут один и тот же результат.
 let refreshInFlight: Promise<string> | null = null;
+let redirectingToLogin = false;
+
+const redirectToLoginOnce = () => {
+  localStorage.removeItem('access_token');
+  localStorage.removeItem('refresh_token');
+  if (!redirectingToLogin && window.location.pathname !== '/login') {
+    redirectingToLogin = true;
+    window.location.href = '/login';
+  }
+};
 
 const refreshAccessToken = (): Promise<string> => {
+  const refresh = localStorage.getItem('refresh_token');
+  if (!refresh) {
+    return Promise.reject(new Error('Missing refresh token'));
+  }
   if (!refreshInFlight) {
     refreshInFlight = axios
-      .post(`${API_BASE_URL}/auth/token/refresh/`, { refresh: localStorage.getItem('refresh_token') })
+      .post(`${API_BASE_URL}/auth/token/refresh/`, { refresh })
       .then((response) => {
-        const { access, refresh } = response.data;
+        const { access, refresh: nextRefresh } = response.data;
         localStorage.setItem('access_token', access);
-        if (refresh) localStorage.setItem('refresh_token', refresh);
+        if (nextRefresh) localStorage.setItem('refresh_token', nextRefresh);
         return access as string;
       })
       .finally(() => { refreshInFlight = null; });
   }
   return refreshInFlight;
 };
+
+// Request interceptor for JWT (proactive refresh avoids parallel 401 storms)
+api.interceptors.request.use(async (config) => {
+  const url = String(config.url || '');
+  const isAuthBypass = url.includes('/auth/token/') || url.includes('/auth/logout/');
+  let token = localStorage.getItem('access_token');
+  if (token && !isAuthBypass && isJwtExpiringSoon(token) && localStorage.getItem('refresh_token')) {
+    try {
+      token = await refreshAccessToken();
+    } catch {
+      redirectToLoginOnce();
+      token = null;
+    }
+  }
+  if (token) {
+    config.headers.Authorization = `Bearer ${token}`;
+  }
+  return config;
+});
 
 /** Выход: сервер аннулирует refresh-токен, чтобы им нельзя было воспользоваться после выхода. */
 export async function serverLogout(): Promise<void> {
@@ -58,9 +96,7 @@ api.interceptors.response.use(
         originalRequest.headers.Authorization = `Bearer ${access}`;
         return api(originalRequest);
       } catch (refreshError) {
-        localStorage.removeItem('access_token');
-        localStorage.removeItem('refresh_token');
-        window.location.href = '/login';
+        redirectToLoginOnce();
         return Promise.reject(refreshError);
       }
     }

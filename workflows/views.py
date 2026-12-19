@@ -372,8 +372,6 @@ class TaskViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        task.attachments.all().delete()
-
         text_content = (request.data.get('text_content') or '').strip()
         if not text_content:
             if task.task_type == 'APPROVAL':
@@ -484,7 +482,7 @@ class TaskViewSet(viewsets.ModelViewSet):
 
         from notifications.utils import notify
         project = task.workflow.project
-        if task.task_type == 'APPROVAL' and task.status != 'REVIEW':
+        if task.task_type == 'APPROVAL':
             require(self._can_edit(task) or self._is_approver(task), "Отклонить может только согласующий.")
             task.review_comment = reason
             task.status = 'ESCALATED'

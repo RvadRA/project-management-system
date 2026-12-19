@@ -1,19 +1,24 @@
+import datetime
 import json
 import math
 import uuid
-import datetime
 from decimal import Decimal
 from typing import Dict, List, Optional, Tuple, Any
 
 from django.db import connection, models
 from django.utils import timezone
 
+from matching.capacity import holidays_for, period_capacity, workday_hours
 from matching.models import (
     EmployeeProfile, EmployeeSkill, EmployeeUnavailability,
     ProjectParticipation, Skill, WorkloadEntry
 )
 from workflows.models import WorkflowTask
 from projects.models import Project, Task
+
+
+class StaffingSchemaUnavailable(RuntimeError):
+    """Raised when the ai_staffing PostgreSQL schema is not initialized in the active database."""
 
 
 class StaffingService:
@@ -28,8 +33,23 @@ class StaffingService:
     """
 
     @classmethod
+    def ensure_schema_available(cls) -> None:
+        """Проверяет, что схема ai_staffing создана в текущей БД."""
+        with connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT 1 FROM information_schema.tables
+                WHERE table_schema = 'ai_staffing' AND table_name = 'model_versions';
+            """)
+            if not cursor.fetchone():
+                raise StaffingSchemaUnavailable(
+                    "Схема ai_staffing не инициализирована в текущей базе данных. "
+                    "Выполните: python manage.py init_ai_staffing --seed-expert"
+                )
+
+    @classmethod
     def get_active_model_by_name(cls, model_name: str) -> Optional[Dict[str, Any]]:
         """Получить активную модель заданного типа (модуля) и её коэффициенты из ai_staffing."""
+        cls.ensure_schema_available()
         with connection.cursor() as cursor:
             cursor.execute("""
                 SELECT model_version_id, model_name, version_label, model_type, algorithm, activated_at, sample_size, hyperparameters
@@ -277,6 +297,7 @@ class StaffingService:
                 "effort_ratio": round(ratio, 2),
                 "effort_risk_pct": round(risk_pct, 1),
                 "model_version": effort_model.get("version_label"),
+                "source": "active_ml",
             }
         else:
             d_val = float(criteria.get("D", 0.6))
@@ -290,6 +311,7 @@ class StaffingService:
                 "effort_ratio": round(ratio, 2),
                 "effort_risk_pct": round(risk_pct, 1),
                 "model_version": None,
+                "source": "heuristic_fallback",
             }
 
     @classmethod
@@ -311,6 +333,7 @@ class StaffingService:
             return {
                 "on_time_probability": round(p, 4),
                 "model_version": deadline_model.get("version_label"),
+                "source": "active_ml",
             }
         else:
             p = 0.5 * float(criteria.get("D", 0.6)) + 0.5 * float(criteria.get("A", 0.5))
@@ -318,6 +341,7 @@ class StaffingService:
             return {
                 "on_time_probability": round(p, 4),
                 "model_version": None,
+                "source": "heuristic_fallback",
             }
 
     @classmethod
@@ -378,12 +402,7 @@ class StaffingService:
     @classmethod
     def sync_task(cls, workflow_task: WorkflowTask) -> str:
         """Синхронизирует задачу в ai_staffing.tasks и возвращает её UUID."""
-        project = None
-        if workflow_task.workflow and workflow_task.workflow.project:
-            project = workflow_task.workflow.project
-        else:
-            project = Project.objects.first()
-
+        project = workflow_task.workflow.project if (workflow_task.workflow and workflow_task.workflow.project) else None
         project_uuid = cls.sync_project(project) if project else None
 
         # complexity_level (1-5)
@@ -425,45 +444,71 @@ class StaffingService:
             return str(cursor.fetchone()[0])
 
     @classmethod
-    def calculate_criteria(
+    def calculate_criteria_with_meta(
         cls,
         profile: EmployeeProfile,
         task: Any,
-        required_skills: Optional[List[Dict[str, Any]]] = None
-    ) -> Dict[str, float]:
+        required_skills: Optional[List[Dict[str, Any]]] = None,
+        as_of: Optional[datetime.datetime] = None,
+        exclude_task_id: Optional[int] = None,
+    ) -> Tuple[Dict[str, float], Dict[str, Any]]:
         """
-        Расчёт 6 фундаментальных критериев подбора (K, P, T, Q, A, D) в диапазоне [0.0, 1.0]:
-          K — Компетенции (соответствие стека и уровней владения)
-          P — Опыт проекта (участие в проекте, знание его домена и модулей)
-          T — Опыт аналогичных задач (выполнение задач схожего типа/сложности)
-          Q — Качество (доля задач без дефектов и без повторных переделок)
-          A — Доступность (1 - процент текущей загрузки, отсутствие отпусков)
-          D — Дисциплина/сроки (соблюдение дедлайнов и плановых оценок)
-        Поддерживает как сохранённый WorkflowTask, так и словарь черновика задачи.
+        Расчёт 6 критериев (K, P, T, Q, A, D) в [0.0, 1.0] и метаданных достоверности/пробелов.
+        Единые правила с scoring.py:
+          - K учитывает и min_level, и preferred_level (по умолчанию 3).
+          - A НЕ считает отсутствие WorkloadEntry за 100% свободное время (нейтральный prior 0.5).
+          - P раздельно отмечает участие в проекте (in_project) и совпадение домена (domain_match).
+          - При передаче as_of учитываются только события строго до as_of, а exclude_task_id исключается.
         """
-        # 1. Критерий K (Компетенции)
-        user_skills = {es.skill.name.lower(): es.level for es in profile.employee_skills.all()}
-        user_skill_ids = {es.skill_id: es.level for es in profile.employee_skills.all()}
+        data_gaps: List[str] = []
+        if exclude_task_id is None and hasattr(task, 'id') and getattr(task, 'id', None) is not None:
+            exclude_task_id = task.id if as_of is not None else None
+        if as_of is not None:
+            if isinstance(as_of, datetime.date) and not isinstance(as_of, datetime.datetime):
+                as_of = datetime.datetime.combine(as_of, datetime.time.min, tzinfo=timezone.get_current_timezone())
+            elif timezone.is_naive(as_of):
+                as_of = timezone.make_aware(as_of, timezone.get_current_timezone())
+
+        # 1. Критерий K (Компетенции) — один запрос с select_related('skill')
+        emp_skills = list(profile.employee_skills.select_related('skill').all())
+        user_skills = {es.skill.name.lower(): es.level for es in emp_skills}
+        user_skill_ids = {es.skill_id: es.level for es in emp_skills}
+        k_matched: List[str] = []
+        k_below_minimum: List[str] = []
+        k_missing: List[str] = []
+
         if required_skills:
             scores = []
             for req in required_skills:
-                sname = req.get("name", "").lower()
+                raw_name = req.get("name", "")
+                sname = raw_name.lower()
+                label = raw_name or f"#{req.get('skill_id')}"
                 sid = req.get("skill_id")
-                min_lvl = req.get("min_level", 2)
-                user_lvl = user_skill_ids.get(sid) or user_skills.get(sname, 0)
-                if user_lvl >= min_lvl:
-                    scores.append(1.0)
-                elif user_lvl > 0:
-                    scores.append(user_lvl / min_lvl)
-                else:
+                min_lvl = max(1, min(5, int(req.get("min_level", 2) or 2)))
+                pref_lvl = max(min_lvl, min(5, int(req.get("preferred_level", 3) or 3)))
+                user_lvl = user_skill_ids.get(sid) if sid in user_skill_ids else user_skills.get(sname, 0)
+                if not user_lvl:
                     scores.append(0.0)
+                    k_missing.append(label)
+                elif user_lvl < min_lvl:
+                    scores.append(0.5 * (user_lvl / min_lvl))
+                    k_below_minimum.append(f"{label} ({user_lvl} из {min_lvl})")
+                else:
+                    # Совпадает с scoring.py: минимум = 0.5, остаток по близости к preferred_level
+                    scores.append(0.5 + 0.5 * min(user_lvl / pref_lvl, 1.0))
+                    k_matched.append(f"{label} ({user_lvl})")
             k_score = sum(scores) / len(scores) if scores else 0.5
         else:
-            # Если навыки не выделены явно — берем средний уровень подтвержденных навыков
-            if user_skills:
+            if user_skills and as_of is None:
                 k_score = min(sum(user_skills.values()) / (len(user_skills) * 5.0), 1.0)
+            elif as_of is not None:
+                k_score = 0.5
+                data_gaps.append("Требуемые навыки задачи не указаны на момент as_of (K=0.50 prior)")
             else:
                 k_score = 0.3
+                data_gaps.append("Навыки не заполнены")
+        if as_of is not None:
+            data_gaps.append("История уровней навыков на as_of не хранится (использован текущий профиль)")
 
         # 2. Критерий P (Опыт в проекте и домене)
         if hasattr(task, 'workflow') and task.workflow and task.workflow.project:
@@ -475,10 +520,24 @@ class StaffingService:
         else:
             project = None
 
+        in_project = False
+        domain_match = False
+        project_domain = project.domain if project else ""
         p_score = 0.2
         if project:
-            # Участие в этом же проекте
-            in_project = ProjectParticipation.objects.filter(employee=profile, project=project).exists()
+            if as_of is not None:
+                prior_proj_tasks = WorkflowTask.objects.filter(
+                    assigned_to=profile.user,
+                    workflow__project=project,
+                    status__in=['DONE', 'COMPLETED'],
+                    completed_at__isnull=False,
+                    completed_at__lt=as_of,
+                )
+                if exclude_task_id is not None:
+                    prior_proj_tasks = prior_proj_tasks.exclude(id=exclude_task_id)
+                in_project = prior_proj_tasks.exists()
+            else:
+                in_project = ProjectParticipation.objects.filter(employee=profile, project=project).exists()
             domain_match = bool(profile.domain and project.domain and profile.domain.lower() == project.domain.lower())
             if in_project:
                 p_score = 1.0
@@ -486,64 +545,102 @@ class StaffingService:
                 p_score = 0.7
             else:
                 p_score = 0.4
+            if not profile.domain:
+                data_gaps.append("Домен в профиле не указан")
 
         # 3. Критерий T (Опыт аналогичных задач)
         task_type = getattr(task, 'task_type', None) or (task.get('task_type') if isinstance(task, dict) else 'DEVELOPMENT')
-        similar_done = WorkflowTask.objects.filter(
+        similar_qs = WorkflowTask.objects.filter(
             assigned_to=profile.user,
             task_type=task_type,
-            status__in=['DONE', 'COMPLETED']
-        ).count()
+            status__in=['DONE', 'COMPLETED'],
+        )
+        if as_of is not None:
+            similar_qs = similar_qs.filter(completed_at__isnull=False, completed_at__lt=as_of)
+        if exclude_task_id is not None:
+            similar_qs = similar_qs.exclude(id=exclude_task_id)
+        similar_done = similar_qs.count()
+        t_is_prior = similar_done == 0
         t_score = min(similar_done / 5.0, 1.0)
         if t_score < 0.2:
             t_score = 0.2
+        if t_is_prior and as_of is not None:
+            data_gaps.append("Нет аналогичных завершённых задач до as_of (T=0.20 prior)")
 
         # 4. Критерий Q (Качество)
-        # Оцениваем по историческим отзывам и рейтингам
         participations = ProjectParticipation.objects.filter(employee=profile, performance_score__gt=0)
-        if participations.exists():
-            avg_perf = sum(p.performance_score for p in participations) / participations.count()
+        if as_of is not None:
+            participations = participations.filter(rated_at__isnull=False, rated_at__lt=as_of)
+        rated_count = participations.count()
+        if rated_count > 0:
+            avg_perf = sum(p.performance_score for p in participations) / rated_count
             q_score = max(0.1, min(1.0, avg_perf))
+            q_is_prior = False
         else:
-            q_score = 0.7  # Нейтральный prior при отсутствии дефектов
+            q_score = 0.7
+            q_is_prior = True
+            data_gaps.append("Нет оценок завершённых проектов (Q=0.70 prior)")
 
-        # 5. Критерий A (Доступность)
-        workload = profile.current_workload_percentage
-        free_ratio = max(0.0, (100.0 - workload) / 100.0)
-        today = datetime.date.today()
+        # 5. Критерий A (Доступность по рабочим дням календаря на период задачи)
+        ref_date = as_of.date() if as_of is not None else datetime.date.today()
         raw_due = getattr(task, 'due_date', None) or (task.get('due_date') if isinstance(task, dict) else None)
-        if isinstance(raw_due, str):
-            try:
-                task_due = datetime.date.fromisoformat(raw_due)
-            except ValueError:
-                task_due = today + datetime.timedelta(days=7)
+        if isinstance(raw_due, datetime.datetime):
+            task_due = raw_due.date()
         elif isinstance(raw_due, datetime.date):
             task_due = raw_due
+        elif isinstance(raw_due, str):
+            try:
+                task_due = datetime.date.fromisoformat(raw_due[:10])
+            except ValueError:
+                task_due = ref_date + datetime.timedelta(days=7)
         else:
-            task_due = today + datetime.timedelta(days=7)
+            task_due = ref_date + datetime.timedelta(days=7)
+        if task_due < ref_date:
+            task_due = ref_date + datetime.timedelta(days=7)
 
-        has_absence = EmployeeUnavailability.objects.filter(
-            employee=profile,
-            start_date__lte=task_due,
-            end_date__gte=today
-        ).exists()
-        if has_absence:
-            free_ratio *= 0.3
-        a_score = round(max(0.05, min(1.0, free_ratio)), 4)
+        period_entries = list(
+            profile.active_entries().filter(start_date__lte=task_due, end_date__gte=ref_date)
+        )
+        workload_known = bool(period_entries)
+        if project:
+            period_entries = [e for e in period_entries if e.project_id != project.id]
+        unavail = list(
+            EmployeeUnavailability.objects.filter(
+                employee=profile, start_date__lte=task_due, end_date__gte=ref_date
+            )
+        )
+        holidays = holidays_for(project.calendar if project is not None else None)
+        cap = period_capacity(period_entries, unavail, ref_date, task_due, holidays, workday_hours())
+        if workload_known:
+            free_ratio = max(0.0, 1.0 - cap['avg_load_percent'] / 100.0)
+        else:
+            # Единое правило с scoring.py: отсутствие записей ≠ 100% свободного времени.
+            free_ratio = 0.5
+            data_gaps.append("Нет записей загрузки за период (A рассчитана от нейтральных 50%)")
+        a_score = round(max(0.0, min(1.0, free_ratio * cap['present_share'])), 4)
 
         # 6. Критерий D (Соблюдение сроков и дисциплина)
         completed_tasks = WorkflowTask.objects.filter(
             assigned_to=profile.user,
-            status__in=['DONE', 'COMPLETED']
+            status__in=['DONE', 'COMPLETED'],
+            due_date__isnull=False,
+            completed_at__isnull=False,
         )
+        if as_of is not None:
+            completed_tasks = completed_tasks.filter(completed_at__lt=as_of)
+        if exclude_task_id is not None:
+            completed_tasks = completed_tasks.exclude(id=exclude_task_id)
         total_comp = completed_tasks.count()
         if total_comp > 0:
-            on_time = completed_tasks.filter(completed_at__date__lte=models.F('due_date')).count()
+            on_time = completed_tasks.filter(completed_at__lte=models.F('due_date')).count()
             d_score = max(0.1, min(1.0, on_time / total_comp))
+            d_is_prior = False
         else:
-            d_score = 0.6  # Нейтральный prior
+            d_score = 0.6
+            d_is_prior = True
+            data_gaps.append("Нет завершённых задач с дедлайнами (D=0.60 prior)")
 
-        return {
+        criteria = {
             "K": round(k_score, 4),
             "P": round(p_score, 4),
             "T": round(t_score, 4),
@@ -551,6 +648,50 @@ class StaffingService:
             "A": round(a_score, 4),
             "D": round(d_score, 4),
         }
+        meta = {
+            "competence": {
+                "required": len(required_skills or []),
+                "matched": k_matched,
+                "below_minimum": k_below_minimum,
+                "missing": k_missing,
+            },
+            "project": {
+                "in_project": in_project,
+                "domain_match": domain_match,
+                "project_domain": project_domain or None,
+                "profile_domain": profile.domain or None,
+            },
+            "task_type": {"task_type": task_type, "similar_done": similar_done, "is_prior": t_is_prior},
+            "quality": {"rated_projects": rated_count, "is_prior": q_is_prior},
+            "availability": {
+                "workload_known": workload_known,
+                "avg_load_percent": cap['avg_load_percent'] if workload_known else None,
+                "peak_load_percent": cap['peak_load_percent'] if workload_known else None,
+                "present_share": cap['present_share'],
+                "unavailable_days": cap['unavailable_days'],
+                "working_days": cap['working_days'],
+            },
+            "deadline": {"completed_with_dates": total_comp, "is_prior": d_is_prior},
+            "as_of": as_of.isoformat() if as_of is not None else None,
+            "excluded_task_id": exclude_task_id,
+            "data_gaps": data_gaps,
+        }
+        return criteria, meta
+
+    @classmethod
+    def calculate_criteria(
+        cls,
+        profile: EmployeeProfile,
+        task: Any,
+        required_skills: Optional[List[Dict[str, Any]]] = None,
+        as_of: Optional[datetime.datetime] = None,
+        exclude_task_id: Optional[int] = None,
+    ) -> Dict[str, float]:
+        """Возвращает только словарь критериев K, P, T, Q, A, D (совместимый интерфейс)."""
+        criteria, _meta = cls.calculate_criteria_with_meta(
+            profile, task, required_skills, as_of=as_of, exclude_task_id=exclude_task_id,
+        )
+        return criteria
 
     @classmethod
     def score_candidate(
@@ -590,60 +731,110 @@ class StaffingService:
         cls,
         task: WorkflowTask,
         required_skills: Optional[List[Dict[str, Any]]] = None,
-        candidate_profiles: Optional[List[EmployeeProfile]] = None
+        candidate_profiles: Optional[List[EmployeeProfile]] = None,
+        apply_filters: bool = True,
     ) -> Dict[str, Any]:
         """
-        Генерирует рекомендацию подбора для задачи, сохраняет результаты
-        в ai_staffing.task_recommendations, task_candidates и candidate_feature_snapshots.
+        Генерирует рекомендацию подбора для задачи с едиными жёсткими фильтрами
+        и честными объяснениями, сохраняет результаты в ai_staffing.
         """
         model_info = cls.get_active_model()
         task_uuid = cls.sync_task(task)
         planned_hours = float(getattr(task, 'estimated_hours', None) or (task.get('estimated_hours') if isinstance(task, dict) else 8.0) or 8.0)
 
         if candidate_profiles is None:
-            candidate_profiles = list(EmployeeProfile.objects.select_related('user').all())
+            candidate_profiles = list(
+                EmployeeProfile.objects.select_related('user').filter(user__is_active=True).exclude(user__role='ADMIN')
+            )
 
         candidates_data = []
         for prof in candidate_profiles:
             emp_uuid = cls.sync_employee(prof)
-            crit = cls.calculate_criteria(prof, task, required_skills)
+            crit, meta = cls.calculate_criteria_with_meta(prof, task, required_skills)
             score, prob = cls.score_candidate(crit, model_info)
             contrib_info = cls.explain_contributions(crit, model_info)
             effort_info = cls.predict_effort(crit, planned_hours)
             deadline_info = cls.predict_deadline(crit)
 
-            # Генерация обоснования
+            # Единые жёсткие фильтры (совпадают с scoring.py / ai-recommend)
+            exclusion_reasons = []
+            comp_meta = meta["competence"]
+            avail_meta = meta["availability"]
+            proj_meta = meta["project"]
+
+            if apply_filters and required_skills:
+                if comp_meta["missing"]:
+                    exclusion_reasons.append({
+                        "code": "missing_required_skills",
+                        "skills": comp_meta["missing"],
+                        "message": "Нет обязательных навыков: " + ", ".join(comp_meta["missing"]),
+                    })
+                if comp_meta["below_minimum"]:
+                    exclusion_reasons.append({
+                        "code": "below_minimum_skills",
+                        "skills": comp_meta["below_minimum"],
+                        "message": "Навыки ниже минимального уровня: " + ", ".join(comp_meta["below_minimum"]),
+                    })
+            if crit["A"] <= 0.0:
+                exclusion_reasons.append({
+                    "code": "zero_availability",
+                    "message": "Нет доступности в выбранном периоде.",
+                })
+            is_eligible = len(exclusion_reasons) == 0
+            exclusion_reason = "; ".join(r["message"] for r in exclusion_reasons) if exclusion_reasons else None
+
+            # Честные сильные стороны и риски (без ложных утверждений про проект и неизвестную загрузку!)
             strengths = []
             risks = []
-            if crit["K"] >= 0.7:
-                strengths.append("Высокое соответствие требуемым навыкам")
+            if required_skills and not comp_meta["missing"] and not comp_meta["below_minimum"]:
+                if crit["K"] >= 0.95:
+                    strengths.append("Полное соответствие требуемым навыкам (не ниже рекомендуемого уровня)")
+                else:
+                    strengths.append("Обязательные навыки подтверждены (ниже желаемого уровня)")
+            elif crit["K"] >= 0.7:
+                strengths.append("Высокий уровень навыков профиля")
             elif crit["K"] < 0.4:
                 risks.append("Недостаточный уровень ключевых компетенций")
 
-            if crit["P"] >= 0.7:
-                strengths.append("Знаком с архитектурой и доменной областью проекта")
-            if crit["A"] >= 0.7:
+            if proj_meta["in_project"]:
+                strengths.append("Участвовал в этом проекте")
+            elif proj_meta["domain_match"]:
+                strengths.append(f"Опыт в домене проекта ({proj_meta['project_domain']}), но в этом проекте не участвовал")
+
+            if not avail_meta["workload_known"]:
+                risks.append("Нет записей загрузки за период — доступность не подтверждена (нейтральная оценка)")
+            elif crit["A"] >= 0.7:
                 strengths.append("Высокая доступность, нет рисков перегрузки")
             elif crit["A"] < 0.3:
                 risks.append("Высокая текущая занятость или пересечение с отпуском")
 
-            if crit["D"] >= 0.8:
+            if meta["deadline"]["is_prior"]:
+                risks.append("Нет истории завершённых задач с дедлайнами (D=prior)")
+            elif crit["D"] >= 0.8:
                 strengths.append("Стабильное соблюдение сроков выполнения")
 
+            if meta["quality"]["is_prior"]:
+                risks.append("Нет ручных оценок проектов (Q=prior)")
+
             explanation = (
-                f"Кандидат набрал балл {score:.1%} (K={crit['K']:.2f}, P={crit['P']:.2f}, "
-                f"T={crit['T']:.2f}, Q={crit['Q']:.2f}, A={crit['A']:.2f}, D={crit['D']:.2f}). "
+                f"Кандидат набрал балл {score:.1%} по {model_info['version_label']} "
+                f"(K={crit['K']:.2f}, P={crit['P']:.2f}, T={crit['T']:.2f}, "
+                f"Q={crit['Q']:.2f}, A={crit['A']:.2f}, D={crit['D']:.2f}). "
                 + ("; ".join(strengths) if strengths else "Базовые показатели.")
             )
+            if not avail_meta["workload_known"]:
+                explanation += " Внимание: фактическая загрузка не подтверждена."
 
             candidates_data.append({
                 "profile": prof,
                 "employee_uuid": emp_uuid,
                 "criteria": crit,
+                "meta": meta,
                 "score_total": score,
                 "score_probability": prob,
-                "is_eligible": crit["A"] > 0.05,
-                "exclusion_reason": "Критическая перегрузка" if crit["A"] <= 0.05 else None,
+                "is_eligible": is_eligible,
+                "exclusion_reason": exclusion_reason,
+                "exclusion_reasons": exclusion_reasons,
                 "strengths": strengths,
                 "risks": risks,
                 "explanation": explanation,
@@ -655,17 +846,26 @@ class StaffingService:
                 "predicted_effort_hours": effort_info["predicted_effort_hours"],
                 "effort_ratio": effort_info["effort_ratio"],
                 "effort_risk_pct": effort_info["effort_risk_pct"],
+                "effort_model_version": effort_info["model_version"],
+                "effort_source": effort_info["source"],
                 "on_time_probability": deadline_info["on_time_probability"],
+                "deadline_model_version": deadline_info["model_version"],
+                "deadline_source": deadline_info["source"],
+                "data_gaps": meta["data_gaps"],
+                "workload_known": avail_meta["workload_known"],
             })
 
-        # Ранжирование по баллу
-        candidates_data.sort(key=lambda x: x["score_total"], reverse=True)
-        for rank, c in enumerate(candidates_data, start=1):
+        # Ранжирование: сначала eligible по баллу, затем excluded
+        candidates_data.sort(key=lambda x: (x["is_eligible"], x["score_total"]), reverse=True)
+        eligible_list = [c for c in candidates_data if c["is_eligible"]]
+        excluded_list = [c for c in candidates_data if not c["is_eligible"]]
+        for rank, c in enumerate(eligible_list, start=1):
             c["rank_position"] = rank
+        for idx, c in enumerate(excluded_list, start=len(eligible_list) + 1):
+            c["rank_position"] = idx
 
         # Запись в ai_staffing
         with connection.cursor() as cursor:
-            # 1. Создание рекомендации
             cursor.execute("""
                 INSERT INTO ai_staffing.task_recommendations (
                     task_id, model_version_id, recommendation_status, task_analysis,
@@ -680,7 +880,18 @@ class StaffingService:
                     "task_title": task.name,
                     "task_type": task.task_type,
                     "complexity": task.risk_level,
-                    "required_skills": required_skills or []
+                    "required_skills": required_skills or [],
+                    "predictions": {
+                        c["employee_uuid"]: {
+                            "contributions": c["contributions"],
+                            "top_factors": c["top_factors"],
+                            "predicted_effort_hours": c["predicted_effort_hours"],
+                            "effort_ratio": c["effort_ratio"],
+                            "effort_risk_pct": c["effort_risk_pct"],
+                            "on_time_probability": c["on_time_probability"],
+                        }
+                        for c in candidates_data
+                    },
                 }, ensure_ascii=False),
                 model_info["model_type"],
                 model_info["version_label"],
@@ -738,11 +949,28 @@ class StaffingService:
             "recommendation_id": rec_id,
             "model_version": model_info["version_label"],
             "model_type": model_info["model_type"],
+            "algorithm": model_info["algorithm"],
+            "model_status": "active_ml" if model_info["model_type"] == "statistical" else "expert_baseline",
             "coefficients": model_info["coefficients"],
+            "intercept": model_info.get("intercept", 0.0),
+            "competence_filter_applied": bool(apply_filters and required_skills),
+            "total_considered": len(candidates_data),
+            "eligible_count": len(eligible_list),
+            "excluded_count": len(excluded_list),
+            "excluded_candidates": [
+                {
+                    "employee_id": c["profile"].id,
+                    "full_name": c["profile"].user.get_full_name() or c["profile"].user.username,
+                    "position": c["profile"].position,
+                    "reasons": c["exclusion_reasons"],
+                }
+                for c in excluded_list
+            ],
             "candidates": [
                 {
                     "candidate_id": c["candidate_id"],
                     "employee_id": c["profile"].id,
+                    "user_id": c["profile"].user_id,
                     "full_name": c["profile"].user.get_full_name() or c["profile"].user.username,
                     "position": c["profile"].position,
                     "rank": c["rank_position"],
@@ -757,11 +985,55 @@ class StaffingService:
                     "predicted_effort_hours": c["predicted_effort_hours"],
                     "effort_ratio": c["effort_ratio"],
                     "effort_risk_pct": c["effort_risk_pct"],
+                    "effort_model_version": c["effort_model_version"],
+                    "effort_source": c["effort_source"],
                     "on_time_probability": c["on_time_probability"],
+                    "deadline_model_version": c["deadline_model_version"],
+                    "deadline_source": c["deadline_source"],
+                    "data_gaps": c["data_gaps"],
+                    "workload_known": c["workload_known"],
                 }
-                for c in candidates_data[:5]
+                for c in eligible_list
             ]
         }
+
+    @classmethod
+    def record_assignment_decision(
+        cls,
+        recommendation_id: str,
+        task_uuid: str,
+        selected_candidate_id: Optional[str],
+        decision: str,
+        decided_by: str = "pm",
+        reason: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Optional[str]:
+        """Фиксирует решение менеджера по рекомендации в ai_staffing.assignment_decisions."""
+        allowed = {
+            'accepted_recommendation', 'selected_other', 'rejected_all',
+            'no_assignment', 'multiple_assignees',
+        }
+        if decision not in allowed:
+            raise ValueError(f"Недопустимое решение по рекомендации: {decision}")
+        with connection.cursor() as cursor:
+            cursor.execute("""
+                INSERT INTO ai_staffing.assignment_decisions (
+                    recommendation_id, task_id, selected_candidate_id,
+                    decision, decided_by, reason, metadata
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s, %s::jsonb
+                ) RETURNING decision_id;
+            """, [
+                recommendation_id,
+                task_uuid,
+                selected_candidate_id,
+                decision,
+                decided_by,
+                reason,
+                json.dumps(metadata or {}, ensure_ascii=False),
+            ])
+            row = cursor.fetchone()
+            return str(row[0]) if row else None
 
     @classmethod
     def record_assignment_with_snapshot(
@@ -770,12 +1042,15 @@ class StaffingService:
         profile: EmployeeProfile,
         recommendation_id: Optional[str] = None,
         candidate_id: Optional[str] = None,
-        assigned_by: str = "pm"
+        assigned_by: str = "pm",
+        decision_reason: Optional[str] = None,
     ) -> str:
         """
         Фиксирует назначение сотрудника на задачу и создаёт неизменяемый снимок
         характеристик кандидата на момент назначения (task_assignment_snapshots).
+        Если передан recommendation_id — фиксирует решение ПМ в assignment_decisions.
         """
+        cls.ensure_schema_available()
         task_uuid = cls.sync_task(task)
         emp_uuid = cls.sync_employee(profile)
         crit = cls.calculate_criteria(profile, task)
@@ -784,18 +1059,57 @@ class StaffingService:
             cursor.execute("""
                 INSERT INTO ai_staffing.task_assignments (
                     task_id, employee_id, recommendation_id, candidate_id,
-                    assigned_by, assigned_at, assignment_role, assignment_status
+                    assigned_by, assigned_at, assignment_role, assignment_status, decision_reason
                 ) VALUES (
-                    %s, %s, %s, %s, %s, now(), 'primary', 'completed'
+                    %s, %s, %s, %s, %s, now(), 'primary', 'active', %s
                 ) RETURNING assignment_id;
             """, [
                 task_uuid,
                 emp_uuid,
                 recommendation_id,
                 candidate_id,
-                assigned_by
+                assigned_by,
+                decision_reason,
             ])
             assignment_id = str(cursor.fetchone()[0])
+
+            # Если указана рекомендация — фиксируем решение в assignment_decisions
+            if recommendation_id:
+                resolved_candidate_id = candidate_id
+                rank_position = None
+                if resolved_candidate_id:
+                    cursor.execute("""
+                        SELECT rank_position FROM ai_staffing.task_candidates
+                        WHERE candidate_id = %s AND recommendation_id = %s LIMIT 1;
+                    """, [resolved_candidate_id, recommendation_id])
+                    cand_row = cursor.fetchone()
+                    if cand_row:
+                        rank_position = cand_row[0]
+                else:
+                    cursor.execute("""
+                        SELECT candidate_id, rank_position FROM ai_staffing.task_candidates
+                        WHERE recommendation_id = %s AND employee_id = %s
+                        ORDER BY rank_position ASC NULLS LAST LIMIT 1;
+                    """, [recommendation_id, emp_uuid])
+                    cand_row = cursor.fetchone()
+                    if cand_row:
+                        resolved_candidate_id = str(cand_row[0])
+                        rank_position = cand_row[1]
+
+                decision = (
+                    'accepted_recommendation'
+                    if resolved_candidate_id and rank_position is not None and rank_position <= 3
+                    else 'selected_other'
+                )
+                cls.record_assignment_decision(
+                    recommendation_id=recommendation_id,
+                    task_uuid=task_uuid,
+                    selected_candidate_id=resolved_candidate_id,
+                    decision=decision,
+                    decided_by=assigned_by,
+                    reason=decision_reason,
+                    metadata={"rank_position": rank_position, "assignment_id": assignment_id},
+                )
 
             # Сохранение снимка на момент назначения
             cursor.execute("""
@@ -830,43 +1144,59 @@ class StaffingService:
         critical_defects: int = 0,
         total_defects: int = 0,
         rework_count: int = 0,
-        actual_effort_hours: Optional[float] = None
+        actual_effort_hours: Optional[float] = None,
+        comment: str = "",
     ) -> str:
         """
         Записывает фактический результат выполнения задачи в task_executions и task_outcomes.
         Эти данные используются в качестве целевых меток (target) при машинном обучении.
         """
+        cls.ensure_schema_available()
+        if not task.assigned_to or not hasattr(task.assigned_to, 'profile'):
+            raise ValueError(
+                "У задачи нет назначенного исполнителя с профилем сотрудника — "
+                "невозможно корректно зафиксировать исход для обучения модели."
+            )
+
         task_uuid = cls.sync_task(task)
-        emp_uuid = cls.sync_employee(task.assigned_to.profile) if (task.assigned_to and hasattr(task.assigned_to, 'profile')) else None
-        if not emp_uuid:
-            # Fallback к первому доступному сотруднику если у задачи нет исполнителя
-            emp_uuid = cls.sync_employee(EmployeeProfile.objects.first())
+        emp_uuid = cls.sync_employee(task.assigned_to.profile)
 
         planned_hours = float(task.estimated_hours or 8.0)
         actual_hours = float(actual_effort_hours) if actual_effort_hours is not None else planned_hours
         effort_dev_pct = round(((actual_hours - planned_hours) / planned_hours) * 100.0, 2) if planned_hours > 0 else 0.0
 
+        finished_at = task.completed_at or timezone.now()
+        if task.due_date is not None:
+            on_time = bool(finished_at <= task.due_date)
+        else:
+            on_time = bool(effort_dev_pct <= 10.0)
+
         # Целевой бинарный показатель успешности:
-        # задача принята, нет критических дефектов и не более 1 возврата на доработку
+        # задача принята, нет критических дефектов, не более 1 возврата на доработку и качество >= 70
         target_success = bool(accepted and critical_defects == 0 and rework_count <= 1 and quality_score >= 70.0)
+        review_comment = (comment or task.review_comment or "").strip()
 
         with connection.cursor() as cursor:
             # 1. Создаем execution
             cursor.execute("""
                 INSERT INTO ai_staffing.task_executions (
                     task_id, assignment_id, employee_id, started_at, completed_at,
-                    planned_effort_hours, actual_effort_hours, execution_status
+                    planned_effort_hours, actual_effort_hours,
+                    planned_due_at, actual_completed_at, execution_status
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, 'completed'
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                 ) RETURNING execution_id;
             """, [
                 task_uuid,
                 assignment_id,
                 emp_uuid,
-                task.started_at or timezone.now(),
-                task.completed_at or timezone.now(),
+                task.started_at or finished_at,
+                finished_at if accepted else None,
                 planned_hours,
-                actual_hours
+                actual_hours,
+                task.due_date,
+                finished_at if accepted else None,
+                'completed' if accepted else 'in_progress',
             ])
             exec_id = str(cursor.fetchone()[0])
 
@@ -888,14 +1218,29 @@ class StaffingService:
                 critical_defects,
                 total_defects,
                 rework_count,
-                effort_dev_pct <= 10.0,
+                on_time,
                 effort_dev_pct,
                 json.dumps({
                     "target_success": target_success,
-                    "review_comment": task.review_comment or "",
+                    "review_comment": review_comment,
                     "recorded_at": timezone.now().isoformat()
-                })
+                }, ensure_ascii=False)
             ])
             outcome_id = str(cursor.fetchone()[0])
+
+            # 3. Если задача принята — закрываем активное назначение
+            if accepted:
+                if assignment_id:
+                    cursor.execute("""
+                        UPDATE ai_staffing.task_assignments
+                        SET assignment_status = 'completed'
+                        WHERE assignment_id = %s AND assignment_status = 'active';
+                    """, [assignment_id])
+                else:
+                    cursor.execute("""
+                        UPDATE ai_staffing.task_assignments
+                        SET assignment_status = 'completed'
+                        WHERE task_id = %s AND employee_id = %s AND assignment_status = 'active';
+                    """, [task_uuid, emp_uuid])
 
             return outcome_id

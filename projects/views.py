@@ -914,6 +914,24 @@ class TaskViewSet(viewsets.ModelViewSet):
             # Исполнитель может менять только статус собственной задачи
             require(task.assigned_to_id == user.id, "Вы не можете редактировать чужие задачи.")
             require(changed <= {'status'}, "Исполнитель может изменять только статус своей задачи.")
+        if 'block' in changed:
+            target_block = serializer.validated_data['block']
+            target_project = target_block.project
+            if target_project:
+                require(
+                    access.has_project_perm(user, target_project, 'can_edit_tasks'),
+                    "Нет прав переносить задачу в этот проект.",
+                )
+            else:
+                require(access.can_manage_library(user), "Нет прав переносить задачу в шаблон.")
+        target_block = serializer.validated_data.get('block', task.block)
+        if 'parent' in changed and serializer.validated_data['parent'] is not None:
+            parent_task = serializer.validated_data['parent']
+            require(
+                parent_task.block_id == target_block.id,
+                "Родительская задача должна принадлежать тому же этапу плана.",
+            )
+            require(parent_task.id != task.id, "Задача не может быть родителем самой себя.")
         if 'assigned_to' in changed and serializer.validated_data['assigned_to'] != task.assigned_to and project:
             self._require_assign(project)
         serializer.save()
@@ -1117,10 +1135,13 @@ class TaskDependencyViewSet(viewsets.ModelViewSet):
         user = self.request.user
         if access.has_global_access(user):
             return qs
-        visible = Q(from_task__block__project_id__in=access.project_ids_with_perm(user, 'can_view_all_tasks'))
+        visible_ids = access.project_ids_with_perm(user, 'can_view_all_tasks')
+        visible_from = Q(from_task__block__project_id__in=visible_ids)
+        visible_to = Q(to_task__block__project_id__in=visible_ids)
         if access.can_manage_library(user):
-            visible |= Q(from_task__block__project__isnull=True)
-        return qs.filter(visible)
+            visible_from |= Q(from_task__block__project__isnull=True)
+            visible_to |= Q(to_task__block__project__isnull=True)
+        return qs.filter(visible_from & visible_to)
 
     def _require_edit(self, *tasks):
         for task in tasks:

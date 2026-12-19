@@ -69,6 +69,9 @@ jobs:
       - name: Apply migrations to test database
         run: python manage.py migrate --noinput
 
+      - name: Initialize ai_staffing schema
+        run: python manage.py init_ai_staffing --seed-expert
+
       - name: Run database-free STT unit tests
         run: >-
           python -m unittest
@@ -76,8 +79,11 @@ jobs:
           assistant.test_speech_provider_unit
           -v
 
-      - name: Run assistant tests
-        run: python manage.py test assistant.tests assistant.test_transcript_correction --noinput
+      - name: Run full Django test suite
+        run: >-
+          python manage.py test
+          accounts projects workflows plans matching notifications assistant
+          --noinput
 
   frontend:
     name: Frontend (React + Vite)

@@ -449,7 +449,7 @@ const AppContext = createContext<AppContextType | undefined>(undefined);
 // ─── Provider ─────────────────────────────────────────────────────────────────
 
 export const AppProvider = ({ children }: { children: ReactNode }) => {
-  const { user } = useAuth();
+  const { user, loading: authLoading } = useAuth();
 
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectRoles, setProjectRoles] = useState<Record<string, string>>({});
@@ -485,7 +485,7 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
   const fetchList = (url: string) => fetchAllPages(url).then(items => ({ data: items }));
 
   const fetchAllData = useCallback(async (silent = false): Promise<boolean> => {
-    if (!user) return true;
+    if (authLoading || !user) return true;
     if (!silent) setLoading(true);
     try {
       const results = await Promise.allSettled([
@@ -546,18 +546,25 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [user]);
+  }, [authLoading, user]);
 
-  useEffect(() => { fetchAllData(); }, [fetchAllData]);
-
-  // Real-time updates polling (every 60 seconds, silent)
   useEffect(() => {
-    if (!user) return;
+    if (!authLoading && user) {
+      void fetchAllData();
+    } else if (!authLoading && !user) {
+      setLoading(false);
+    }
+  }, [authLoading, user, fetchAllData]);
+
+  // Real-time updates polling (every 60 seconds, silent; skip while tab is hidden)
+  useEffect(() => {
+    if (authLoading || !user) return;
     const interval = setInterval(() => {
-      fetchAllData(true);
+      if (document.hidden) return;
+      void fetchAllData(true);
     }, 60000);
     return () => clearInterval(interval);
-  }, [user, fetchAllData]);
+  }, [authLoading, user, fetchAllData]);
 
   // ── Task ─────────────────────────────────────────────────────────────────
 

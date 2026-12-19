@@ -12,7 +12,7 @@ interface TaskAcceptanceModalProps {
   };
   isOpen: boolean;
   onClose: () => void;
-  onSuccess: () => void;
+  onSuccess: (accepted: boolean, comment: string) => void | Promise<void>;
 }
 
 export default function TaskAcceptanceModal({
@@ -45,10 +45,15 @@ export default function TaskAcceptanceModal({
         total_defects: totalDefects,
         rework_count: reworkCount,
         actual_effort_hours: actualHours,
+        comment: comment.trim(),
       });
 
-      toast.success('Результат приёмки зафиксирован в аналитической базе!');
-      onSuccess();
+      toast.success(
+        accepted
+          ? 'Результат приёмки зафиксирован в аналитической базе!'
+          : 'Возврат на доработку зафиксирован в аналитической базе!'
+      );
+      await onSuccess(accepted, comment.trim());
       onClose();
     } catch (e: any) {
       console.error('Failed to record outcome:', e);

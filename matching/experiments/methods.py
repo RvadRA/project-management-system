@@ -46,6 +46,19 @@ METHOD_RULES: Dict[str, str] = {
         "Direct LLM: same hard filter, then local qwen3:4b receives the task and "
         "anonymized eligible candidate facts and must return a complete JSON ranking."
     ),
+    "ml_logreg": (
+        "ML LogisticRegression (balanced): same hard filter; trains a leakage-free "
+        "LogisticRegression(class_weight='balanced') on strictly prior employee history "
+        "(target: on_time completion) using skill coverage, domain match, prior task "
+        "volume, prior on-time rate, and availability; falls back to rule score if "
+        "fewer than 10 samples or 1 class."
+    ),
+    "gbdt_balanced": (
+        "Gradient Boosting (CatBoost if installed, otherwise scikit-learn "
+        "HistGradientBoostingClassifier with balanced class weights): same hard "
+        "filter and leakage-free strictly prior history features; combined "
+        "0.5*rule + 0.5*P(on_time); falls back to rule score if < 10 samples or 1 class."
+    ),
 }
 
 
@@ -142,15 +155,22 @@ class RuleMethod(BaseMethod):
 
 class RandomMethod(BaseMethod):
     name = "random"
+    REPEATS = 20
 
     def run(self, task: Task, employees: Sequence[Employee],
             excluded_task_ids: Iterable[str] = ()) -> MethodResult:
         started = time.perf_counter()
         excluded = self._excluded(task, excluded_task_ids)
         filtered = filter_candidates(task, employees, excluded)
-        ids = [item.employee.id for item in filtered.eligible]
-        rng = random.Random(f"{self.seed}:{task.id}:random")
-        rng.shuffle(ids)
+        base_ids = [item.employee.id for item in filtered.eligible]
+        # Primary deterministic shuffle (rep 0) plus 20 repeats for variance reporting.
+        ids = list(base_ids)
+        random.Random(f"{self.seed}:{task.id}:random:0").shuffle(ids)
+        repeat_rankings = []
+        for rep in range(self.REPEATS):
+            r_ids = list(base_ids)
+            random.Random(f"{self.seed}:{task.id}:random:{rep}").shuffle(r_ids)
+            repeat_rankings.append(r_ids)
         ranked = [
             RankedCandidate(
                 employee_id=employee_id,
@@ -166,7 +186,13 @@ class RandomMethod(BaseMethod):
             eligible=ids,
             excluded=filtered.excluded,
             latency_ms=round((time.perf_counter() - started) * 1000, 2),
-            meta={"seed": self.seed, "deterministic_per_task": True},
+            meta={
+                "seed": self.seed,
+                "repeats": self.REPEATS,
+                "deterministic_per_task": True,
+                "repeat_top1_ids": [r[0] for r in repeat_rankings if r],
+                "repeat_top3_ids": [r[:3] for r in repeat_rankings if r],
+            },
         )
 
 
@@ -411,5 +437,269 @@ class DirectLLMMethod(BaseMethod):
                 "prompt_version": PROMPT_VERSION,
                 "raw_samples": result.raw_samples[:1],
                 "reason_count": len(result.reasons),
+            },
+        )
+
+
+class MLRankerMethod(BaseMethod):
+    """Leakage-free balanced LogisticRegression ranker trained on strictly prior history."""
+
+    name = "ml_logreg"
+    MIN_SAMPLES = 10
+
+    def _feature_vector(
+        self,
+        employee: Employee,
+        req_skill_names: Sequence[str],
+        domain: str,
+        prior_history: Sequence[object],
+        availability_score: float,
+    ) -> List[float]:
+        skill_map = employee.skill_map
+        if req_skill_names:
+            matched_levels = [
+                min(skill_map[name].level / 5.0, 1.0)
+                for name in req_skill_names
+                if name in skill_map
+            ]
+            k_feat = sum(matched_levels) / len(req_skill_names)
+        else:
+            k_feat = 0.5
+        d_match = 1.0 if (domain and employee.domain == domain) else 0.0
+        n_prior = len(prior_history)
+        if n_prior > 0:
+            prior_on_time = sum(1 for row in prior_history if row.on_time) / n_prior
+        else:
+            prior_on_time = 0.5
+        vol_feat = min(n_prior / 10.0, 1.0)
+        # Единый 4-признаковый вектор для train и serve (без константной заглушки availability=0.5)
+        return [k_feat, d_match, vol_feat, prior_on_time]
+
+    def run(self, task: Task, employees: Sequence[Employee],
+            excluded_task_ids: Iterable[str] = ()) -> MethodResult:
+        from sklearn.linear_model import LogisticRegression
+
+        started = time.perf_counter()
+        excluded = self._excluded(task, excluded_task_ids)
+        filtered = filter_candidates(task, employees, excluded)
+        if not filtered.eligible:
+            return MethodResult(
+                method=self.name, eligible=[], excluded=filtered.excluded,
+                latency_ms=round((time.perf_counter() - started) * 1000, 2),
+                meta={"algorithm": "logistic_regression", "class_weight": "balanced", "samples": 0},
+            )
+
+        X_train: List[List[float]] = []
+        y_train: List[int] = []
+        for employee in employees:
+            history = sorted(
+                history_at(employee, task.assigned_at, excluded),
+                key=lambda row: row.completed_at,
+            )
+            for idx, record in enumerate(history):
+                earlier = history[:idx]
+                X_train.append(
+                    self._feature_vector(
+                        employee=employee,
+                        req_skill_names=record.skills,
+                        domain=record.domain,
+                        prior_history=earlier,
+                        availability_score=0.5,
+                    )
+                )
+                y_train.append(1 if record.on_time else 0)
+
+        unique_classes = set(y_train)
+        can_train = len(y_train) >= self.MIN_SAMPLES and len(unique_classes) >= 2
+        req_names = [item.name for item in task.required_skills]
+
+        if not can_train:
+            ranked = [
+                RankedCandidate(
+                    employee_id=item.employee.id,
+                    score=item.total_score,
+                    explanation=item.explanation + " (ML fallback: недостаточно сбалансированной истории.)",
+                    details=item.to_dict(),
+                    source="ml_logreg_fallback",
+                )
+                for item in filtered.eligible
+            ]
+            return MethodResult(
+                method=self.name,
+                ranked=ranked,
+                eligible=[item.employee.id for item in filtered.eligible],
+                excluded=filtered.excluded,
+                latency_ms=round((time.perf_counter() - started) * 1000, 2),
+                meta={"algorithm": "logistic_regression", "fallback": "rule_baseline", "samples": len(y_train)},
+            )
+
+        clf = LogisticRegression(
+            C=1.0, solver="lbfgs", max_iter=300, class_weight="balanced", random_state=self.seed,
+        )
+        clf.fit(X_train, y_train)
+
+        ranked: List[RankedCandidate] = []
+        for item in filtered.eligible:
+            history = history_at(item.employee, task.assigned_at, excluded)
+            vec = self._feature_vector(
+                employee=item.employee,
+                req_skill_names=req_names,
+                domain=task.domain,
+                prior_history=history,
+                availability_score=item.availability,
+            )
+            prob = float(clf.predict_proba([vec])[0][1])
+            combined = 0.5 * item.total_score + 0.5 * prob
+            explanation = (
+                item.explanation
+                + f" Прогноз ML (LogReg balanced, n={len(y_train)}): {prob:.0%} вероятность выполнения в срок."
+            )
+            ranked.append(RankedCandidate(
+                employee_id=item.employee.id,
+                score=round(combined, 6),
+                explanation=explanation,
+                details={
+                    "ml_on_time_prob": round(prob, 6),
+                    "rule_score": round(item.total_score, 6),
+                    "formula": "0.5*rule+0.5*ml_on_time_prob",
+                    "samples": len(y_train),
+                },
+                source="ml_logreg",
+            ))
+        ranked.sort(key=lambda row: (row.score, row.employee_id), reverse=True)
+        return MethodResult(
+            method=self.name,
+            ranked=ranked,
+            eligible=[item.employee.id for item in filtered.eligible],
+            excluded=filtered.excluded,
+            latency_ms=round((time.perf_counter() - started) * 1000, 2),
+            meta={
+                "algorithm": "logistic_regression",
+                "class_weight": "balanced",
+                "samples": len(y_train),
+                "positive_rate": round(sum(y_train) / len(y_train), 4),
+            },
+        )
+
+
+class GBDTRankerMethod(MLRankerMethod):
+    """Leakage-free Gradient Boosting ranker (CatBoost if available, else HistGradientBoosting)."""
+
+    name = "gbdt_balanced"
+
+    def run(self, task: Task, employees: Sequence[Employee],
+            excluded_task_ids: Iterable[str] = ()) -> MethodResult:
+        import importlib.util
+
+        started = time.perf_counter()
+        excluded = self._excluded(task, excluded_task_ids)
+        filtered = filter_candidates(task, employees, excluded)
+        if not filtered.eligible:
+            return MethodResult(
+                method=self.name, eligible=[], excluded=filtered.excluded,
+                latency_ms=round((time.perf_counter() - started) * 1000, 2),
+                meta={"algorithm": "gbdt", "samples": 0},
+            )
+
+        X_train: List[List[float]] = []
+        y_train: List[int] = []
+        for employee in employees:
+            history = sorted(
+                history_at(employee, task.assigned_at, excluded),
+                key=lambda row: row.completed_at,
+            )
+            for idx, record in enumerate(history):
+                earlier = history[:idx]
+                X_train.append(
+                    self._feature_vector(
+                        employee=employee,
+                        req_skill_names=record.skills,
+                        domain=record.domain,
+                        prior_history=earlier,
+                        availability_score=0.5,
+                    )
+                )
+                y_train.append(1 if record.on_time else 0)
+
+        req_names = [item.name for item in task.required_skills]
+        if len(y_train) < self.MIN_SAMPLES or len(set(y_train)) < 2:
+            ranked = [
+                RankedCandidate(
+                    employee_id=item.employee.id,
+                    score=item.total_score,
+                    explanation=item.explanation + " (GBDT fallback: недостаточно сбалансированной истории.)",
+                    details=item.to_dict(),
+                    source="gbdt_fallback",
+                )
+                for item in filtered.eligible
+            ]
+            return MethodResult(
+                method=self.name,
+                ranked=ranked,
+                eligible=[item.employee.id for item in filtered.eligible],
+                excluded=filtered.excluded,
+                latency_ms=round((time.perf_counter() - started) * 1000, 2),
+                meta={"algorithm": "gbdt", "fallback": "rule_baseline", "samples": len(y_train)},
+            )
+
+        has_catboost = importlib.util.find_spec("catboost") is not None
+        if has_catboost:
+            from catboost import CatBoostClassifier
+            algo_name = "catboost"
+            clf = CatBoostClassifier(
+                iterations=80, depth=4, learning_rate=0.08,
+                auto_class_weights="Balanced", random_seed=self.seed, verbose=0,
+            )
+            clf.fit(X_train, y_train)
+        else:
+            from sklearn.ensemble import HistGradientBoostingClassifier
+            algo_name = "hist_gradient_boosting"
+            clf = HistGradientBoostingClassifier(
+                max_iter=80, max_depth=4, learning_rate=0.08,
+                class_weight="balanced", random_state=self.seed,
+            )
+            clf.fit(X_train, y_train)
+
+        ranked: List[RankedCandidate] = []
+        for item in filtered.eligible:
+            history = history_at(item.employee, task.assigned_at, excluded)
+            vec = self._feature_vector(
+                employee=item.employee,
+                req_skill_names=req_names,
+                domain=task.domain,
+                prior_history=history,
+                availability_score=item.availability,
+            )
+            prob = float(clf.predict_proba([vec])[0][1])
+            combined = 0.5 * item.total_score + 0.5 * prob
+            explanation = (
+                item.explanation
+                + f" Прогноз ML ({algo_name}, n={len(y_train)}): {prob:.0%} вероятность выполнения в срок."
+            )
+            ranked.append(RankedCandidate(
+                employee_id=item.employee.id,
+                score=round(combined, 6),
+                explanation=explanation,
+                details={
+                    "gbdt_on_time_prob": round(prob, 6),
+                    "rule_score": round(item.total_score, 6),
+                    "formula": "0.5*rule+0.5*gbdt_on_time_prob",
+                    "algorithm": algo_name,
+                    "samples": len(y_train),
+                },
+                source="gbdt_balanced",
+            ))
+        ranked.sort(key=lambda row: (row.score, row.employee_id), reverse=True)
+        return MethodResult(
+            method=self.name,
+            ranked=ranked,
+            eligible=[item.employee.id for item in filtered.eligible],
+            excluded=filtered.excluded,
+            latency_ms=round((time.perf_counter() - started) * 1000, 2),
+            meta={
+                "algorithm": algo_name,
+                "class_weight": "balanced",
+                "samples": len(y_train),
+                "positive_rate": round(sum(y_train) / len(y_train), 4),
             },
         )

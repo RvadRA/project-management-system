@@ -1,0 +1,3 @@
+# Keep experiment fixture JSONL files in LF so SHA-256 manifest hashes match on Windows and Linux.
+matching/experiments/fixtures/**/*.jsonl text eol=lf
+matching/experiments/fixtures/**/*.json text eol=lf

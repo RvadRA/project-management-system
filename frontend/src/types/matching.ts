@@ -122,6 +122,9 @@ export interface AssignmentRequest {
   deadlineStatus?: TaskDeadlineStatus;
   competenceFilterApplied?: boolean;
   availabilityKnown?: boolean;
+  currentWorkloadPercent?: number;
+  decisionReason?: string;
+  candidateId?: string;
 }
 
 export interface RecommendationExclusionReason {

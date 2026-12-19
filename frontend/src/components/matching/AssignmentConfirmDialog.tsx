@@ -8,9 +8,11 @@ interface Props {
   submitting: boolean;
   onCancel: () => void;
   onConfirm: () => void;
+  onChangeLoad?: (load: number) => void;
+  onChangeReason?: (reason: string) => void;
 }
 
-export default function AssignmentConfirmDialog({ request, submitting, onCancel, onConfirm }: Props) {
+export default function AssignmentConfirmDialog({ request, submitting, onCancel, onConfirm, onChangeLoad, onChangeReason }: Props) {
   if (!request) return null;
 
   const sameAssignee = request.isTaskAssignment
@@ -80,8 +82,49 @@ export default function AssignmentConfirmDialog({ request, submitting, onCancel,
               <dd className="text-slate-200 font-medium">{memberRoleLabel(request.role)}</dd>
             </div>
             <div>
-              <dt className="text-[10px] uppercase tracking-wider text-slate-500 mb-1">Загрузка</dt>
-              <dd className="text-slate-200 font-medium">{request.load}%</dd>
+              <dt className="text-[10px] uppercase tracking-wider text-slate-500 mb-1">Участие в проекте</dt>
+              <dd className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                request.alreadyMember
+                  ? 'border-blue-500/30 bg-blue-500/10 text-blue-200'
+                  : 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+              }`}>
+                {request.alreadyMember ? 'Уже участник проекта' : 'Не в проекте (будет добавлен)'}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-[10px] uppercase tracking-wider text-slate-500 mb-1">Текущая загрузка</dt>
+              <dd className="text-slate-200 font-medium">
+                {request.currentWorkloadPercent != null ? `${request.currentWorkloadPercent}%` : 'н/д'}
+                {request.availabilityKnown === false && (
+                  <span className="text-[10px] text-amber-300 ml-1">(не подтверждена)</span>
+                )}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+                {request.alreadyMember ? 'Аллокация в проекте' : 'Аллокация при добавлении'}
+              </dt>
+              {onChangeLoad && !request.alreadyMember ? (
+                <dd className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    min={10}
+                    max={100}
+                    step={5}
+                    value={request.load}
+                    onChange={(e) => {
+                      const v = Math.max(10, Math.min(100, Number(e.target.value) || 10));
+                      onChangeLoad(v);
+                    }}
+                    className="w-20 bg-slate-950 border border-slate-700 text-slate-100 rounded px-2 py-1 text-xs focus:border-violet-500 outline-none"
+                  />
+                  <span className="text-slate-400">%</span>
+                </dd>
+              ) : (
+                <dd className="text-slate-200 font-medium">
+                  {request.alreadyMember ? 'без изменений' : `${request.load}%`}
+                </dd>
+              )}
             </div>
             <div>
               <dt className="text-[10px] uppercase tracking-wider text-slate-500 mb-1">
@@ -179,8 +222,26 @@ export default function AssignmentConfirmDialog({ request, submitting, onCancel,
             </div>
           )}
 
+          {onChangeReason && request.isTaskAssignment && (
+            <div className="space-y-1">
+              <label htmlFor="assignment-decision-reason" className="block text-[10px] uppercase tracking-wider text-slate-400">
+                Причина выбора / комментарий (необязательно)
+              </label>
+              <input
+                id="assignment-decision-reason"
+                type="text"
+                value={request.decisionReason ?? ''}
+                onChange={(e) => onChangeReason(e.target.value)}
+                placeholder="Например: релевантный опыт в проекте или перераспределение загрузки"
+                className="w-full bg-slate-950 border border-slate-700 text-slate-100 rounded-lg px-3 py-2 text-xs focus:border-violet-500 outline-none"
+              />
+            </div>
+          )}
+
           <p className="text-[11px] text-slate-500 leading-relaxed">
-            После подтверждения изменится только выбранное назначение. Формула подбора, оценки и база данных не изменяются.
+            После подтверждения назначение будет сохранено в базе данных (для режима AI Staffing
+            дополнительно фиксируется снимок признаков в <code className="text-slate-400">ai_staffing</code>).
+            Формула и активная модель не изменяются.
           </p>
         </div>
 

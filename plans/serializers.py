@@ -29,9 +29,12 @@ class ProjectRoleSerializer(serializers.ModelSerializer):
 
 
 class PlanningBlockRiskSerializer(serializers.ModelSerializer):
-    # Optional: Expand risk info
+    # Read expanded object, accept risk_id on POST/PUT/PATCH
     risk = RiskSerializer(read_only=True)
-    
+    risk_id = serializers.PrimaryKeyRelatedField(
+        queryset=Risk.objects.all(), source='risk', write_only=True,
+    )
+
     class Meta:
         model = PlanningBlockRisk
         fields = '__all__'
@@ -39,7 +42,10 @@ class PlanningBlockRiskSerializer(serializers.ModelSerializer):
 
 class TaskRequiredRoleSerializer(serializers.ModelSerializer):
     role = ProjectRoleSerializer(read_only=True)
-    
+    role_id = serializers.PrimaryKeyRelatedField(
+        queryset=ProjectRole.objects.all(), source='role', write_only=True,
+    )
+
     class Meta:
         model = TaskRequiredRole
         fields = '__all__'

@@ -939,13 +939,14 @@ def search_materials(user, question, limit=5):
     if not materials:
         return []
 
+    doc_texts = [_material_text(m) for m in materials]
+
     # Семантический векторный поиск через Ollama
     q_vector = None
     doc_vectors = {}
     try:
         from matching.ai import embedding_batch
-        doc_texts = [_material_text(m)[:500] for m in materials]
-        batch_inputs = [question] + doc_texts
+        batch_inputs = [question] + [text[:500] for text in doc_texts]
         vectors = embedding_batch(batch_inputs)
         if vectors and len(vectors) == len(batch_inputs):
             q_vector = vectors[0]
@@ -956,8 +957,7 @@ def search_materials(user, question, limit=5):
         pass
 
     scored = []
-    for material in materials:
-        body = _material_text(material)
+    for material, body in zip(materials, doc_texts):
         found = _terms(body)
         overlap = wanted & found
         lexical_score = len(overlap) + (len(wanted & _terms(material.title)) * 2)
@@ -967,7 +967,8 @@ def search_materials(user, question, limit=5):
             try:
                 from matching.ai import cosine
                 sim = cosine(q_vector, doc_vectors[material.id])
-                if sim is not None and sim > 0:
+                # Отсеиваем низкоуровневый шум эмбеддингов (ранее >0.05 проходило всё подряд)
+                if sim is not None and sim >= 0.45:
                     semantic_score = sim * 10.0
             except Exception:
                 pass

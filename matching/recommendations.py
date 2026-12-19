@@ -290,20 +290,26 @@ def recommend_for_draft(project, draft):
                 'task_type': getattr(task, 'task_type', None) or 'DEVELOPMENT',
                 'due_date': end,
             }
-            skill_names = {s.id: s.name for s in Skill.objects.filter(id__in=[req.skill_id for req in required])} if required else {}
+            skill_names = {s.id: s.name for s in known_skills} if required else {}
             req_list = [{"name": skill_names.get(req.skill_id, ""), "skill_id": req.skill_id, "min_level": req.min_level} for req in required]
             criteria = StaffingService.calculate_criteria(candidate.employee, task_dict, req_list)
             score_val, prob_val = StaffingService.score_candidate(criteria, active_model)
-            candidate.total_score = round(prob_val, 4)
+            # Keep deterministic score, cost_fit, and semantic similarity intact; blend model probability cleanly.
+            candidate.total_score = round(
+                prob_val * 0.8 + semantic * 0.2 if semantic is not None else prob_val,
+                4,
+            )
             candidate.details['criteria'] = criteria
             candidate.details['model_version'] = active_model['version_label']
             candidate.details['model_type'] = active_model['model_type']
             candidate.details['score_probability'] = prob_val
-            candidate.competence_fit = criteria['K']
-            candidate.experience_similarity = criteria['P']
-            candidate.availability = criteria['A']
-            candidate.past_performance = criteria['Q']
-            candidate.cost_fit = criteria['D']
+            candidate.details['staffing_model'] = {
+                'version_label': active_model['version_label'],
+                'model_type': active_model['model_type'],
+                'score': score_val,
+                'probability': prob_val,
+                'criteria': criteria,
+            }
 
             strengths = []
             if criteria['K'] >= 0.7:
@@ -318,6 +324,8 @@ def recommend_for_draft(project, draft):
                 f"(K={criteria['K']:.2f}, P={criteria['P']:.2f}, T={criteria['T']:.2f}, "
                 f"Q={criteria['Q']:.2f}, A={criteria['A']:.2f}, D={criteria['D']:.2f})."
             )
+            if semantic is not None:
+                explanation_body += f" Семантическое сходство: {semantic:.0%}."
             if strengths:
                 explanation_body += " " + "; ".join(strengths).capitalize() + "."
             candidate.explanation = explanation_body
@@ -338,7 +346,8 @@ def recommend_for_draft(project, draft):
         warnings.append('Проверьте навыки и срок вручную: анализ задачи выполнен без модели.')
 
     formula_desc = (
-        f"Интеллектуальная модель {active_model['version_label']} ({active_model['model_type']}): P(Y=1) = 1 / (1 + exp(-Z))"
+        f"Интеллектуальная модель {active_model['version_label']} ({active_model['model_type']}): "
+        "0.80 × P(Y=1) + 0.20 × semantic similarity (when available)"
         if active_model else
         '0.80 × deterministic score + 0.20 × semantic similarity (when available)'
     )

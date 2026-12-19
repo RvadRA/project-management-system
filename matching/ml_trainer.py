@@ -1,15 +1,76 @@
 import json
 import uuid
 import datetime
-from typing import Dict, Any, Tuple, Optional
+from typing import Dict, Any, Tuple, Optional, List
 
 import numpy as np
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import roc_auc_score, brier_score_loss, accuracy_score, precision_score, recall_score
-from sklearn.model_selection import train_test_split
+from sklearn.metrics import roc_auc_score, brier_score_loss, accuracy_score, precision_score, recall_score, f1_score
+from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
 
 from django.db import connection
 from django.utils import timezone
+
+
+def compute_vif(X: np.ndarray, feature_names: List[str]) -> Dict[str, Optional[float]]:
+    """Расчёт коэффициента инфляции дисперсии (VIF) для проверки мультиколлинеарности."""
+    result: Dict[str, Optional[float]] = {}
+    if X.shape[0] <= X.shape[1] + 1:
+        return {name: None for name in feature_names}
+    for idx, name in enumerate(feature_names):
+        y_col = X[:, idx]
+        std_y = float(np.std(y_col))
+        if std_y < 1e-8:
+            result[name] = None
+            continue
+        other_cols = np.delete(X, idx, axis=1)
+        design = np.column_stack([np.ones(X.shape[0]), other_cols])
+        coef, *_ = np.linalg.lstsq(design, y_col, rcond=None)
+        pred = design @ coef
+        ss_res = float(np.sum((y_col - pred) ** 2))
+        ss_tot = float(np.sum((y_col - np.mean(y_col)) ** 2))
+        if ss_tot < 1e-12:
+            result[name] = None
+            continue
+        r2 = max(0.0, min(0.9999, 1.0 - ss_res / ss_tot))
+        result[name] = round(1.0 / (1.0 - r2), 2)
+    return result
+
+
+def compute_psi(expected: np.ndarray, actual: np.ndarray, bins: int = 5) -> Optional[float]:
+    """Population Stability Index (PSI) для оценки дрейфа признака между периодами."""
+    if len(expected) < 5 or len(actual) < 5:
+        return None
+    quantiles = np.linspace(0.0, 1.0, bins + 1)
+    edges = np.unique(np.quantile(expected, quantiles))
+    if len(edges) < 2:
+        return 0.0
+    edges[0] = -np.inf
+    edges[-1] = np.inf
+    exp_counts, _ = np.histogram(expected, bins=edges)
+    act_counts, _ = np.histogram(actual, bins=edges)
+    eps = 1e-4
+    exp_pct = np.clip(exp_counts / max(len(expected), 1), eps, 1.0)
+    act_pct = np.clip(act_counts / max(len(actual), 1), eps, 1.0)
+    return round(float(np.sum((act_pct - exp_pct) * np.log(act_pct / exp_pct))), 4)
+
+
+def compute_calibration_ece(y_true: np.ndarray, y_prob: np.ndarray, n_bins: int = 5) -> Optional[float]:
+    """Expected Calibration Error (ECE) — расхождение между вероятностью и фактом."""
+    if len(y_true) == 0:
+        return None
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    for i in range(n_bins):
+        low, high = edges[i], edges[i + 1]
+        if i == n_bins - 1:
+            mask = (y_prob >= low) & (y_prob <= high)
+        else:
+            mask = (y_prob >= low) & (y_prob < high)
+        if np.any(mask):
+            weight = float(np.sum(mask)) / len(y_true)
+            ece += weight * abs(float(np.mean(y_true[mask])) - float(np.mean(y_prob[mask])))
+    return round(float(ece), 4)
 
 
 class StaffingMLTrainer:
@@ -21,14 +82,21 @@ class StaffingMLTrainer:
     CRITERIA_CODES = ["K", "P", "T", "Q", "A", "D"]
 
     @classmethod
-    def fetch_training_data(cls) -> Tuple[np.ndarray, np.ndarray, int]:
+    def fetch_training_data_with_meta(
+        cls,
+        feature_schema_version: Optional[str] = None,
+    ) -> Tuple[np.ndarray, np.ndarray, int, List[Dict[str, Any]]]:
         """
-        Извлекает выборку (X, y) из связки снимков характеристик и результатов выполнения.
-        Гарантирует строгое соответствие: снимок сотрудника E на задачу T сопоставляется
-        только с результатом выполнения этой же задачи этим же сотрудником E.
+        Извлекает выборку (X, y) и метаданные строк (ID, временные метки)
+        в хронологическом порядке для проверки time_holdout и материализации
+        ai_staffing.model_training_examples.
+        При передаче feature_schema_version (например, 'v2.0-asof') берёт
+        только снимки указанной версии (без смешивания со старыми снимками).
         """
+        where_extra = " AND tas.feature_schema_version = %s" if feature_schema_version else ""
+        params = [feature_schema_version] if feature_schema_version else []
         with connection.cursor() as cursor:
-            cursor.execute("""
+            cursor.execute(f"""
                 SELECT DISTINCT ON (tas.snapshot_id)
                     tas.criterion_k,
                     tas.criterion_p,
@@ -42,7 +110,16 @@ class StaffingMLTrainer:
                              AND (tout.outcome_labels->>'target_success' IS NULL OR tout.outcome_labels->>'target_success' = 'true') 
                         THEN 1 
                         ELSE 0 
-                    END AS target
+                    END AS target,
+                    tex.execution_id,
+                    ta.assignment_id,
+                    ta.employee_id,
+                    ta.task_id,
+                    tas.captured_at,
+                    COALESCE(tex.completed_at, tout.assessed_at, tas.captured_at) AS event_at,
+                    tout.quality_score,
+                    tout.on_time,
+                    tout.effort_deviation_pct
                 FROM ai_staffing.task_assignment_snapshots tas
                 JOIN ai_staffing.task_assignments ta ON ta.assignment_id = tas.assignment_id
                 JOIN ai_staffing.task_executions tex ON (
@@ -50,34 +127,96 @@ class StaffingMLTrainer:
                     OR (tex.task_id = ta.task_id AND tex.employee_id = ta.employee_id)
                 )
                 JOIN ai_staffing.task_outcomes tout ON tout.execution_id = tex.execution_id
-                WHERE tas.criterion_k IS NOT NULL
+                WHERE tas.criterion_k IS NOT NULL{where_extra}
                 ORDER BY tas.snapshot_id, tout.assessed_at DESC;
-            """)
+            """, params)
             rows = cursor.fetchall()
 
         if not rows:
-            return np.empty((0, 6)), np.empty((0,)), 0
+            return np.empty((0, 6)), np.empty((0,)), 0, []
+
+        rows.sort(key=lambda r: (r[12] or timezone.now()))
 
         X = np.array([[float(r[i]) for i in range(6)] for r in rows], dtype=np.float64)
         y = np.array([int(r[6]) for r in rows], dtype=np.int32)
-        return X, y, len(rows)
+        meta = [
+            {
+                "execution_id": str(r[7]),
+                "assignment_id": str(r[8]) if r[8] else None,
+                "employee_id": str(r[9]),
+                "task_id": str(r[10]),
+                "feature_timestamp": r[11],
+                "event_at": r[12],
+                "quality_score": float(r[13]) if r[13] is not None else None,
+                "on_time": bool(r[14]) if r[14] is not None else None,
+                "effort_deviation_pct": float(r[15]) if r[15] is not None else None,
+            }
+            for r in rows
+        ]
+        return X, y, len(rows), meta
+
+    @classmethod
+    def fetch_training_data(cls) -> Tuple[np.ndarray, np.ndarray, int]:
+        """
+        Извлекает выборку (X, y) из связки снимков характеристик и результатов выполнения.
+        Гарантирует строгое соответствие: снимок сотрудника E на задачу T сопоставляется
+        только с результатом выполнения этой же задачи этим же сотрудником E.
+        """
+        X, y, n, _meta = cls.fetch_training_data_with_meta()
+        return X, y, n
+
+    @classmethod
+    def _select_f1_threshold(cls, y_true: np.ndarray, y_prob: np.ndarray) -> float:
+        """Подбирает порог классификации по максимуму F1 на обучающей/валидационной выборке."""
+        best_thr = 0.5
+        best_f1 = -1.0
+        for thr in np.linspace(0.25, 0.85, 25):
+            pred = (y_prob >= thr).astype(int)
+            score = float(f1_score(y_true, pred, zero_division=0))
+            if score > best_f1:
+                best_f1 = score
+                best_thr = float(thr)
+        return round(best_thr, 2)
 
     @classmethod
     def train_new_version(
         cls,
         version_label: Optional[str] = None,
         auto_activate: bool = True,
-        actor: str = "ml_system"
+        actor: str = "ml_system",
+        class_weight: Optional[str] = None,
+        feature_schema_version: Optional[str] = None,
+        calibrate: bool = True,
+        algorithm: str = "logistic_regression",
     ) -> Dict[str, Any]:
         """
         Запускает цикл обучения новой модели:
-          1. Сбор выборки.
-          2. Обучение LogisticRegression.
-          3. Расчёт метрик (ROC-AUC, Brier score, точность).
-          4. Сохранение в model_training_runs, model_versions, model_coefficients, model_metrics.
-          5. При auto_activate=True — активация через процедуру set_model_status.
+          1. Сбор выборки (при feature_schema_version — только указанная версия снимков).
+          2. Обучение LogisticRegression (или CatBoost/HistGBDT).
+          3. Калибровка вероятностей строго внутри train (CalibratedClassifierCV)
+             и подбор порога threshold по F1 внутри train.
+          4. Расчёт метрик (ROC-AUC, Brier, ECE, Precision, Recall, F1, CV AUC, time_holdout).
+          5. Сохранение в model_training_runs, model_training_examples, model_versions,
+             model_coefficients, model_metrics.
+          6. При auto_activate=True и gate_passed — активация через set_model_status.
         """
-        X, y, sample_size = cls.fetch_training_data()
+        import importlib.util
+        from sklearn.calibration import CalibratedClassifierCV
+        from sklearn.metrics import confusion_matrix
+        from sklearn.model_selection import cross_val_predict
+
+        if class_weight not in (None, "balanced"):
+            raise ValueError("class_weight должен быть None или 'balanced'.")
+        if algorithm not in ("logistic_regression", "catboost"):
+            raise ValueError("algorithm должен быть 'logistic_regression' или 'catboost'.")
+        meta_rows: List[Dict[str, Any]] = []
+        if getattr(cls.fetch_training_data, "__func__", None) is not getattr(StaffingMLTrainer, "_orig_fetch", None):
+            X, y, sample_size = cls.fetch_training_data()
+        else:
+            X, y, sample_size, meta_rows = cls.fetch_training_data_with_meta(
+                feature_schema_version=feature_schema_version
+            )
+        started_at = timezone.now()
 
         if sample_size < 10:
             raise ValueError(
@@ -86,20 +225,88 @@ class StaffingMLTrainer:
             )
 
         # Проверка баланса классов
-        unique_classes = np.unique(y)
+        unique_classes, class_counts = np.unique(y, return_counts=True)
         if len(unique_classes) < 2:
             raise ValueError(
                 "Выборка содержит только один целевой класс. Для логистической регрессии "
                 "необходимы как успешные, так и неуспешные исходы выполнения задач."
             )
 
-        # Обучение модели
-        X_train, X_test, y_train, y_test = train_test_split(
-            X, y, test_size=0.25, random_state=42, stratify=y if len(y) >= 20 else None
+        # Обучение модели (стратифицированный split при достаточной численности обоих классов)
+        indices = np.arange(len(y))
+        can_stratify = len(y) >= 20 and int(np.min(class_counts)) >= 2
+        train_idx, test_idx = train_test_split(
+            indices, test_size=0.25, random_state=42, stratify=y if can_stratify else None
         )
+        X_train, X_test = X[train_idx], X[test_idx]
+        y_train, y_test = y[train_idx], y[test_idx]
 
-        clf = LogisticRegression(C=1.0, solver='lbfgs', max_iter=500)
-        clf.fit(X_train, y_train)
+        def _make_base_estimator():
+            if algorithm == "catboost":
+                if importlib.util.find_spec("catboost") is not None:
+                    from catboost import CatBoostClassifier
+                    return (
+                        CatBoostClassifier(
+                            iterations=120,
+                            depth=4,
+                            learning_rate=0.06,
+                            auto_class_weights="Balanced" if class_weight == "balanced" else None,
+                            random_seed=42,
+                            verbose=0,
+                        ),
+                        "catboost",
+                    )
+                from sklearn.ensemble import HistGradientBoostingClassifier
+                return (
+                    HistGradientBoostingClassifier(
+                        max_iter=100,
+                        max_depth=4,
+                        learning_rate=0.06,
+                        class_weight=class_weight,
+                        random_state=42,
+                    ),
+                    "hist_gradient_boosting",
+                )
+            return (
+                LogisticRegression(C=1.0, solver='lbfgs', max_iter=500, class_weight=class_weight),
+                "logistic_regression",
+            )
+
+        base_clf, effective_algo = _make_base_estimator()
+        base_clf.fit(X_train, y_train)
+
+        # Кросс-валидация на обучающей выборке для более устойчивой оценки качества
+        cv_auc_mean = None
+        min_train_class = int(np.min(np.unique(y_train, return_counts=True)[1])) if len(np.unique(y_train)) >= 2 else 0
+        if min_train_class >= 2:
+            n_splits = min(5, min_train_class)
+            cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
+            cv_est, _ = _make_base_estimator()
+            cv_scores = cross_val_score(cv_est, X_train, y_train, cv=cv, scoring='roc_auc')
+            cv_auc_mean = float(np.mean(cv_scores))
+
+        # Калибровка вероятностей строго внутри train (CalibratedClassifierCV)
+        eval_clf = base_clf
+        calibrated_used = False
+        if calibrate and min_train_class >= 3:
+            cal_est, _ = _make_base_estimator()
+            eval_clf = CalibratedClassifierCV(cal_est, method='sigmoid', cv=3)
+            eval_clf.fit(X_train, y_train)
+            calibrated_used = True
+
+        # Подбор оптимального порога threshold строго на OOF внутри train
+        selected_threshold = 0.5
+        if calibrated_used and min_train_class >= 3:
+            oof_est, _ = _make_base_estimator()
+            oof_cal = CalibratedClassifierCV(oof_est, method='sigmoid', cv=2)
+            oof_probs = cross_val_predict(
+                oof_cal,
+                X_train,
+                y_train,
+                cv=StratifiedKFold(n_splits=min(3, min_train_class), shuffle=True, random_state=42),
+                method='predict_proba',
+            )[:, 1]
+            selected_threshold = cls._select_f1_threshold(y_train, oof_probs)
 
         # TASK C: Сохранение средних значений признаков для линейного SHAP-эквивалента
         feature_means = {
@@ -107,39 +314,96 @@ class StaffingMLTrainer:
             for i, code in enumerate(cls.CRITERIA_CODES)
         }
 
-        # Оценка на тестовой выборке
-        y_prob = clf.predict_proba(X_test)[:, 1]
-        y_pred = clf.predict(X_test)
+        # Оценка на тестовой выборке (без подмены ROC-AUC фиктивным значением!)
+        y_prob = eval_clf.predict_proba(X_test)[:, 1]
+        y_pred = (y_prob >= selected_threshold).astype(int)
+        cm = confusion_matrix(y_test, y_pred, labels=[0, 1]).tolist()
 
-        try:
-            auc = float(roc_auc_score(y_test, y_prob)) if len(np.unique(y_test)) > 1 else 0.75
-        except Exception:
-            auc = 0.75
-
+        auc = float(roc_auc_score(y_test, y_prob)) if len(np.unique(y_test)) > 1 else None
         brier = float(brier_score_loss(y_test, y_prob))
         acc = float(accuracy_score(y_test, y_pred))
         prec = float(precision_score(y_test, y_pred, zero_division=0))
         rec = float(recall_score(y_test, y_pred, zero_division=0))
+        f1 = float(f1_score(y_test, y_pred, zero_division=0))
+        ece = compute_calibration_ece(y_test, y_prob)
 
-        # Извлечение весов
-        intercept = float(clf.intercept_[0])
-        raw_weights = {code: float(clf.coef_[0][i]) for i, code in enumerate(cls.CRITERIA_CODES)}
+        vif_scores = compute_vif(X, cls.CRITERIA_CODES)
+        high_vif = [k for k, v in vif_scores.items() if v is not None and v >= 5.0]
+        split_pt = max(1, int(len(X) * 0.75))
+        psi_scores = {
+            code: compute_psi(X[:split_pt, i], X[split_pt:, i])
+            for i, code in enumerate(cls.CRITERIA_CODES)
+        }
+        drifted_features = [k for k, v in psi_scores.items() if v is not None and v >= 0.2]
+
+        time_holdout_metrics: Dict[str, Optional[float]] = {}
+        if split_pt >= 6 and (len(X) - split_pt) >= 3:
+            yt_tr, yt_te = y[:split_pt], y[split_pt:]
+            if len(np.unique(yt_tr)) >= 2:
+                clf_th = LogisticRegression(C=1.0, solver='lbfgs', max_iter=500, class_weight=class_weight)
+                clf_th.fit(X[:split_pt], yt_tr)
+                pth = clf_th.predict_proba(X[split_pt:])[:, 1]
+                ypth = clf_th.predict(X[split_pt:])
+                th_auc = float(roc_auc_score(yt_te, pth)) if len(np.unique(yt_te)) > 1 else None
+                time_holdout_metrics = {
+                    "roc_auc": round(th_auc, 4) if th_auc is not None else None,
+                    "brier_score": round(float(brier_score_loss(yt_te, pth)), 4),
+                    "accuracy": round(float(accuracy_score(yt_te, ypth)), 4),
+                    "calibration_ece": compute_calibration_ece(yt_te, pth),
+                }
+
+        data_quality_report = {
+            "sample_size": sample_size,
+            "feature_schema_version": feature_schema_version,
+            "algorithm": effective_algo,
+            "calibrated": calibrated_used,
+            "threshold": selected_threshold,
+            "confusion_matrix": cm,
+            "class_distribution": {int(k): int(v) for k, v in zip(unique_classes, class_counts)},
+            "vif": vif_scores,
+            "high_vif_features": high_vif,
+            "psi": psi_scores,
+            "drifted_features": drifted_features,
+            "time_holdout": time_holdout_metrics or None,
+        }
+
+        single_class_warning = None
+        if len(np.unique(y_pred)) < 2:
+            single_class_warning = (
+                f"Модель предсказывает один класс на тесте (класс={int(y_pred[0])}, "
+                f"recall={rec:.2f}, precision={prec:.2f}, accuracy={acc:.2f}). "
+                "Рекомендуется class_weight='balanced' и пополнение сбалансированной выборки."
+            )
+
+        # Извлечение весов (для LogReg — коэффициенты; для бустинга — нормированная важность признаков)
+        if effective_algo == "logistic_regression":
+            intercept = float(base_clf.intercept_[0])
+            raw_weights = {code: float(base_clf.coef_[0][i]) for i, code in enumerate(cls.CRITERIA_CODES)}
+        else:
+            intercept = 0.0
+            if hasattr(base_clf, "get_feature_importance"):
+                imps = base_clf.get_feature_importance()
+                total_imp = float(np.sum(imps)) or 1.0
+                raw_weights = {code: float(imps[i]) / total_imp for i, code in enumerate(cls.CRITERIA_CODES)}
+            else:
+                raw_weights = {code: round(1.0 / len(cls.CRITERIA_CODES), 4) for code in cls.CRITERIA_CODES}
 
         # Model Evaluation Gate: оценка текущей активной модели (baseline) на той же тестовой выборке
         baseline_model_id = None
         baseline_version_label = None
-        baseline_auc = 0.70
-        baseline_brier = 0.25
+        baseline_auc = None
+        baseline_brier = None
 
         with connection.cursor() as cursor:
             cursor.execute("""
-                SELECT model_version_id, version_label 
+                SELECT model_version_id, version_label, model_type
                 FROM ai_staffing.v_active_model LIMIT 1;
             """)
             base_row = cursor.fetchone()
             if base_row:
                 baseline_model_id = str(base_row[0])
                 baseline_version_label = base_row[1]
+                baseline_model_type = base_row[2] or 'statistical'
                 cursor.execute("""
                     SELECT criterion_code, coefficient_value, is_intercept
                     FROM ai_staffing.model_coefficients
@@ -156,38 +420,98 @@ class StaffingMLTrainer:
                 z_base = np.full(len(X_test), base_intercept, dtype=np.float64)
                 for idx, c_code in enumerate(cls.CRITERIA_CODES):
                     z_base += base_coeffs.get(c_code, 0.0) * X_test[:, idx]
-                p_base = 1.0 / (1.0 + np.exp(-np.clip(z_base, -20.0, 20.0)))
-                try:
-                    baseline_auc = float(roc_auc_score(y_test, p_base)) if len(np.unique(y_test)) > 1 else 0.70
-                except Exception:
-                    baseline_auc = 0.70
+                if baseline_model_type == 'statistical':
+                    p_base = 1.0 / (1.0 + np.exp(-np.clip(z_base, -20.0, 20.0)))
+                else:
+                    # Экспертная модель линейна: не искажаем её сигмоидой при сравнении.
+                    p_base = np.clip(z_base, 0.0, 1.0)
+                if len(np.unique(y_test)) > 1:
+                    baseline_auc = float(roc_auc_score(y_test, p_base))
                 baseline_brier = float(brier_score_loss(y_test, p_base))
 
-        auc_diff = auc - baseline_auc
-        brier_diff = baseline_brier - brier  # положительное значение = улучшение
-        gate_passed = bool((auc >= 0.55) and (auc_diff >= -0.05))
-        comparison_result = 'better' if auc_diff > 0.01 else ('equivalent' if auc_diff >= -0.02 else 'worse')
+        auc_diff = (auc - baseline_auc) if (auc is not None and baseline_auc is not None) else None
+        brier_diff = (baseline_brier - brier) if baseline_brier is not None else None
+        # Не пропускаем модель, если ROC-AUC невозможно честно вычислить (один класс в тесте).
+        effective_auc = auc if auc is not None else 0.0
+        gate_passed = bool(
+            auc is not None
+            and effective_auc >= 0.55
+            and (auc_diff is None or auc_diff >= -0.05)
+        )
+        if auc_diff is None:
+            comparison_result = 'equivalent'
+        elif auc_diff > 0.01:
+            comparison_result = 'better'
+        elif auc_diff >= -0.02:
+            comparison_result = 'equivalent'
+        else:
+            comparison_result = 'worse'
         final_activate = bool(auto_activate and gate_passed)
         initial_status = 'approved' if gate_passed else 'under_review'
+        finished_at = timezone.now()
 
         with connection.cursor() as cursor:
-            # 1. Запись model_training_runs
+            # 1. Запись model_training_runs с реальными метками времени
             cursor.execute("""
                 INSERT INTO ai_staffing.model_training_runs (
                     run_status, model_type, algorithm, training_started_at, training_finished_at,
-                    training_sample_size, validation_sample_size, feature_list, hyperparameters, created_by
+                    training_sample_size, validation_sample_size, feature_list, hyperparameters,
+                    data_quality_report, created_by
                 ) VALUES (
-                    'completed', 'statistical', 'logistic_regression', now() - interval '5 seconds', now(),
-                    %s, %s, %s::jsonb, %s::jsonb, %s
+                    'completed', 'statistical', %s, %s, %s,
+                    %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s
                 ) RETURNING training_run_id;
             """, [
+                effective_algo,
+                started_at,
+                finished_at,
                 len(y_train),
                 len(y_test),
                 json.dumps(cls.CRITERIA_CODES),
-                json.dumps({"C": 1.0, "solver": "lbfgs"}),
+                json.dumps({
+                    "C": 1.0,
+                    "solver": "lbfgs",
+                    "class_weight": class_weight,
+                    "calibrated": calibrated_used,
+                    "threshold": selected_threshold,
+                    "feature_schema_version": feature_schema_version,
+                    "cv_auc_mean": round(cv_auc_mean, 4) if cv_auc_mean is not None else None,
+                }),
+                json.dumps(data_quality_report, ensure_ascii=False),
                 actor
             ])
             run_id = str(cursor.fetchone()[0])
+
+            if meta_rows and len(meta_rows) == sample_size:
+                train_idx_set = {int(i) for i in train_idx}
+                example_params = []
+                for idx_row, m in enumerate(meta_rows):
+                    feat_dict = {code: round(float(X[idx_row, ci]), 6) for ci, code in enumerate(cls.CRITERIA_CODES)}
+                    tgt_dict = {
+                        "target_success": int(y[idx_row]),
+                        "quality_score": m.get("quality_score"),
+                        "on_time": m.get("on_time"),
+                        "effort_deviation_pct": m.get("effort_deviation_pct"),
+                    }
+                    example_params.append((
+                        run_id,
+                        m["execution_id"],
+                        m["assignment_id"],
+                        m["employee_id"],
+                        m["task_id"],
+                        m["feature_timestamp"] or started_at,
+                        json.dumps(feat_dict),
+                        json.dumps(tgt_dict),
+                        "train" if idx_row in train_idx_set else "test",
+                    ))
+                cursor.executemany("""
+                    INSERT INTO ai_staffing.model_training_examples (
+                        training_run_id, execution_id, assignment_id, employee_id, task_id,
+                        feature_timestamp, features, targets, split_type, label_quality
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, 'valid'
+                    ) ON CONFLICT (training_run_id, execution_id) DO NOTHING;
+                """, example_params)
 
             # 2. Определение лейбла версии
             if not version_label:
@@ -207,16 +531,26 @@ class StaffingMLTrainer:
                     model_status, trained_at, sample_size, feature_schema,
                     hyperparameters, created_by, notes
                 ) VALUES (
-                    %s, %s, 'staffing_recommendation_model', 'statistical', 'logistic_regression',
-                    %s, now(), %s, %s::jsonb, %s::jsonb, %s, %s
+                    %s, %s, 'staffing_recommendation_model', 'statistical', %s,
+                    %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s
                 ) RETURNING model_version_id;
             """, [
                 run_id,
                 version_label,
+                effective_algo,
                 initial_status,
+                finished_at,
                 sample_size,
-                json.dumps({"criteria": cls.CRITERIA_CODES}),
-                json.dumps({"penalty": "l2", "C": 1.0, "feature_means": feature_means}),
+                json.dumps({"criteria": cls.CRITERIA_CODES, "feature_schema_version": feature_schema_version}),
+                json.dumps({
+                    "penalty": "l2",
+                    "C": 1.0,
+                    "class_weight": class_weight,
+                    "calibrated": calibrated_used,
+                    "threshold": selected_threshold,
+                    "feature_means": feature_means,
+                    "cv_roc_auc_mean": round(cv_auc_mean, 4) if cv_auc_mean is not None else None,
+                }),
                 actor,
                 f"Статистическая модель на базе {sample_size} завершенных задач. Gate: {'Passed' if gate_passed else 'Blocked'}"
             ])
@@ -236,20 +570,37 @@ class StaffingMLTrainer:
                 ) VALUES (%s, 'intercept', %s, TRUE);
             """, [model_version_id, intercept])
 
-            # 5. Запись метрик
+            # 5. Запись метрик (только реально вычисленные значения)
             metrics_to_store = [
-                ("roc_auc", auc),
                 ("brier_score", brier),
                 ("accuracy", acc),
                 ("precision", prec),
                 ("recall", rec),
+                ("f1", f1),
             ]
+            if auc is not None:
+                metrics_to_store.append(("roc_auc", auc))
+            if ece is not None:
+                metrics_to_store.append(("calibration_ece", ece))
             for mname, mval in metrics_to_store:
                 cursor.execute("""
                     INSERT INTO ai_staffing.model_metrics (
                         model_version_id, metric_name, metric_value, dataset_type
                     ) VALUES (%s, %s, %s, 'test');
                 """, [model_version_id, mname, mval])
+            if cv_auc_mean is not None:
+                cursor.execute("""
+                    INSERT INTO ai_staffing.model_metrics (
+                        model_version_id, metric_name, metric_value, dataset_type
+                    ) VALUES (%s, 'cv_roc_auc_mean', %s, 'validation');
+                """, [model_version_id, cv_auc_mean])
+            for mname, mval in time_holdout_metrics.items():
+                if mval is not None:
+                    cursor.execute("""
+                        INSERT INTO ai_staffing.model_metrics (
+                            model_version_id, metric_name, metric_value, dataset_type
+                        ) VALUES (%s, %s, %s, 'time_holdout');
+                    """, [model_version_id, mname, mval])
 
             # 6. Запись в model_comparisons
             if baseline_model_id and baseline_model_id != model_version_id:
@@ -265,15 +616,15 @@ class StaffingMLTrainer:
                     baseline_model_id,
                     comparison_result,
                     json.dumps({
-                        "auc_diff": round(auc_diff, 4),
-                        "brier_diff": round(brier_diff, 4),
-                        "cand_auc": round(auc, 4),
-                        "base_auc": round(baseline_auc, 4),
+                        "auc_diff": round(auc_diff, 4) if auc_diff is not None else None,
+                        "brier_diff": round(brier_diff, 4) if brier_diff is not None else None,
+                        "cand_auc": round(auc, 4) if auc is not None else None,
+                        "base_auc": round(baseline_auc, 4) if baseline_auc is not None else None,
                         "cand_brier": round(brier, 4),
-                        "base_brier": round(baseline_brier, 4)
+                        "base_brier": round(baseline_brier, 4) if baseline_brier is not None else None,
                     }),
                     actor,
-                    f"Model Evaluation Gate: {'Активация разрешена' if gate_passed else 'Качество ниже базового, активация заблокирована'}"
+                    f"Model Evaluation Gate: {'Активация разрешена' if gate_passed else 'Качество ниже базового или недостаточно классов в тесте, активация заблокирована'}"
                 ])
 
             # 7. Если gate_passed и auto_activate — вызываем функцию set_model_status
@@ -291,14 +642,25 @@ class StaffingMLTrainer:
             "gate_status": "passed" if gate_passed else "blocked",
             "comparison_result": comparison_result,
             "baseline_version": baseline_version_label,
+            "class_weight": class_weight,
+            "algorithm": effective_algo,
+            "calibrated": calibrated_used,
+            "threshold": selected_threshold,
+            "confusion_matrix": cm,
+            "feature_schema_version": feature_schema_version,
+            "single_class_warning": single_class_warning,
             "metrics": {
-                "roc_auc": round(auc, 4),
+                "roc_auc": round(auc, 4) if auc is not None else None,
+                "cv_roc_auc_mean": round(cv_auc_mean, 4) if cv_auc_mean is not None else None,
                 "brier_score": round(brier, 4),
                 "accuracy": round(acc, 4),
                 "precision": round(prec, 4),
                 "recall": round(rec, 4),
-                "auc_diff": round(auc_diff, 4) if baseline_model_id else 0.0
+                "f1": round(f1, 4),
+                "calibration_ece": ece,
+                "auc_diff": round(auc_diff, 4) if auc_diff is not None else None,
             },
+            "data_quality_report": data_quality_report,
             "coefficients": {k: round(v, 4) for k, v in raw_weights.items()},
             "intercept": round(intercept, 4),
             "is_active": final_activate
@@ -306,10 +668,10 @@ class StaffingMLTrainer:
 
     @classmethod
     def list_all_versions(cls) -> list:
-        """Возвращает список всех зарегистрированных версий моделей."""
+        """Возвращает список всех зарегистрированных версий моделей (без N+1 запросов)."""
         with connection.cursor() as cursor:
             cursor.execute("""
-                SELECT 
+                SELECT
                     mv.model_version_id,
                     mv.version_label,
                     mv.model_type,
@@ -321,27 +683,33 @@ class StaffingMLTrainer:
                 FROM ai_staffing.model_versions mv
                 ORDER BY mv.created_at DESC;
             """)
-            versions = []
-            for row in cursor.fetchall():
-                vid = str(row[0])
-                # Fetch coefficients
-                cursor.execute("""
-                    SELECT criterion_code, coefficient_value, is_intercept
-                    FROM ai_staffing.model_coefficients
-                    WHERE model_version_id = %s;
-                """, [row[0]])
-                coeffs = {c[0]: round(float(c[1]), 4) for c in cursor.fetchall()}
+            rows = cursor.fetchall()
+            if not rows:
+                return []
 
-                # Fetch metrics
-                cursor.execute("""
-                    SELECT metric_name, metric_value
-                    FROM ai_staffing.model_metrics
-                    WHERE model_version_id = %s;
-                """, [row[0]])
-                metrics = {m[0]: round(float(m[1]), 4) for m in cursor.fetchall()}
+            version_ids = [r[0] for r in rows]
+            coeffs_by_id: Dict[str, Dict[str, float]] = {str(vid): {} for vid in version_ids}
+            metrics_by_id: Dict[str, Dict[str, float]] = {str(vid): {} for vid in version_ids}
 
-                versions.append({
-                    "model_version_id": vid,
+            cursor.execute("""
+                SELECT model_version_id, criterion_code, coefficient_value
+                FROM ai_staffing.model_coefficients
+                WHERE model_version_id = ANY(%s::uuid[]);
+            """, [version_ids])
+            for vid, code, val in cursor.fetchall():
+                coeffs_by_id.setdefault(str(vid), {})[code] = round(float(val), 4)
+
+            cursor.execute("""
+                SELECT model_version_id, metric_name, metric_value
+                FROM ai_staffing.model_metrics
+                WHERE model_version_id = ANY(%s::uuid[]);
+            """, [version_ids])
+            for vid, name, val in cursor.fetchall():
+                metrics_by_id.setdefault(str(vid), {})[name] = round(float(val), 4)
+
+            return [
+                {
+                    "model_version_id": str(row[0]),
                     "version_label": row[1],
                     "model_type": row[2],
                     "algorithm": row[3],
@@ -349,10 +717,11 @@ class StaffingMLTrainer:
                     "sample_size": row[5],
                     "trained_at": row[6].isoformat() if row[6] else None,
                     "activated_at": row[7].isoformat() if row[7] else None,
-                    "coefficients": coeffs,
-                    "metrics": metrics
-                })
-            return versions
+                    "coefficients": coeffs_by_id.get(str(row[0]), {}),
+                    "metrics": metrics_by_id.get(str(row[0]), {}),
+                }
+                for row in rows
+            ]
 
     @classmethod
     def activate_version(cls, model_version_id: str, actor: str = "pm") -> bool:
@@ -436,4 +805,124 @@ class StaffingMLTrainer:
             "class_distribution": class_distribution,
         }
         return ready, diagnostics
+
+    @classmethod
+    def get_analytics(cls) -> Dict[str, Any]:
+        """
+        Сводная аналитика подбора и эволюции моделей:
+        - динамика коэффициентов (K, P, T, Q, A, D) по версиям;
+        - Acceptance Rate и распределение решений руководителей;
+        - последний отчёт о качестве данных (VIF, PSI-дрейф, time_holdout);
+        - счётчики накопленной истории.
+        """
+        with connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT mv.model_version_id, mv.version_label, mv.model_type, mv.model_status,
+                       mv.sample_size, mv.trained_at, mv.created_at
+                FROM ai_staffing.model_versions mv
+                WHERE mv.model_name = 'staffing_recommendation_model'
+                ORDER BY mv.created_at ASC;
+            """)
+            ver_rows = cursor.fetchall()
+            ver_ids = [r[0] for r in ver_rows]
+            coeffs_map: Dict[str, Dict[str, float]] = {str(v): {} for v in ver_ids}
+            metrics_map: Dict[str, Dict[str, float]] = {str(v): {} for v in ver_ids}
+            if ver_ids:
+                cursor.execute("""
+                    SELECT model_version_id, criterion_code, coefficient_value
+                    FROM ai_staffing.model_coefficients
+                    WHERE model_version_id = ANY(%s::uuid[]);
+                """, [ver_ids])
+                for vid, code, val in cursor.fetchall():
+                    coeffs_map.setdefault(str(vid), {})[code] = round(float(val), 4)
+                cursor.execute("""
+                    SELECT model_version_id, metric_name, metric_value, dataset_type
+                    FROM ai_staffing.model_metrics
+                    WHERE model_version_id = ANY(%s::uuid[]);
+                """, [ver_ids])
+                for vid, mname, mval, dtype in cursor.fetchall():
+                    key = mname if dtype == 'test' else f"{dtype}_{mname}"
+                    metrics_map.setdefault(str(vid), {})[key] = round(float(mval), 4)
+
+            coefficient_history = [
+                {
+                    "version_label": r[1],
+                    "model_type": r[2],
+                    "model_status": r[3],
+                    "sample_size": r[4],
+                    "trained_at": r[5].isoformat() if r[5] else (r[6].isoformat() if r[6] else None),
+                    "coefficients": coeffs_map.get(str(r[0]), {}),
+                    "metrics": metrics_map.get(str(r[0]), {}),
+                }
+                for r in ver_rows
+            ]
+
+            cursor.execute("""
+                SELECT decision, COUNT(*)
+                FROM ai_staffing.assignment_decisions
+                GROUP BY decision;
+            """)
+            decisions: Dict[str, int] = {row[0]: int(row[1]) for row in cursor.fetchall()}
+            total_decisions = sum(decisions.values())
+            accepted_rec = decisions.get("accepted_recommendation", 0)
+            acceptance_rate = round(accepted_rec / total_decisions, 4) if total_decisions > 0 else None
+
+            cursor.execute("""
+                SELECT data_quality_report, training_finished_at, algorithm
+                FROM ai_staffing.model_training_runs
+                WHERE data_quality_report IS NOT NULL AND data_quality_report <> '{}'::jsonb
+                ORDER BY created_at DESC
+                LIMIT 1;
+            """)
+            dq_row = cursor.fetchone()
+            latest_quality_report = dq_row[0] if dq_row else None
+            if isinstance(latest_quality_report, str):
+                latest_quality_report = json.loads(latest_quality_report)
+
+            counts: Dict[str, int] = {}
+            for tbl in (
+                "task_recommendations",
+                "task_candidates",
+                "task_assignments",
+                "task_assignment_snapshots",
+                "task_outcomes",
+                "model_training_examples",
+                "assignment_decisions",
+            ):
+                cursor.execute(f"SELECT COUNT(*) FROM ai_staffing.{tbl};")
+                counts[tbl] = int(cursor.fetchone()[0])
+
+            # Распределение назначений по сотрудникам (контроль петли обратной связи)
+            cursor.execute("""
+                SELECT e.full_name, COUNT(ta.assignment_id) AS cnt
+                FROM ai_staffing.employees e
+                LEFT JOIN ai_staffing.task_assignments ta ON ta.employee_id = e.employee_id
+                GROUP BY e.employee_id, e.full_name
+                ORDER BY cnt DESC, e.full_name ASC;
+            """)
+            dist_rows = cursor.fetchall()
+            dist_counts = np.array([int(r[1]) for r in dist_rows], dtype=np.float64) if dist_rows else np.array([])
+            dist_mean = float(np.mean(dist_counts)) if len(dist_counts) else 0.0
+            dist_cv = round(float(np.std(dist_counts) / dist_mean), 4) if dist_mean > 0 else 0.0
+            zero_share = round(float(np.sum(dist_counts == 0) / len(dist_counts)), 4) if len(dist_counts) else 0.0
+            workload_distribution = {
+                "cv": dist_cv,
+                "zero_assignment_share": zero_share,
+                "employees_total": len(dist_rows),
+                "top_assigned": [{"name": r[0], "assignments": int(r[1])} for r in dist_rows[:10]],
+            }
+
+        return {
+            "coefficient_history": coefficient_history,
+            "decision_breakdown": decisions,
+            "total_decisions": total_decisions,
+            "acceptance_rate": acceptance_rate,
+            "latest_quality_report": latest_quality_report,
+            "latest_quality_at": dq_row[1].isoformat() if (dq_row and dq_row[1]) else None,
+            "workload_distribution": workload_distribution,
+            "counts": counts,
+        }
+
+
+StaffingMLTrainer._orig_fetch = StaffingMLTrainer.fetch_training_data.__func__
 

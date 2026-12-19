@@ -9,6 +9,7 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, roc_auc_sco
 from sklearn.model_selection import train_test_split
 
 from django.db import connection
+from django.utils import timezone
 
 logger = logging.getLogger('ai')
 
@@ -105,6 +106,7 @@ class StaffingEffortTrainer:
         Целевая переменная: y = log(actual / planned).
         Признаки: [K, P, T, Q, A, D, log(planned)].
         """
+        started_at = timezone.now()
         data = cls.fetch_training_data()
         sample_size = data["sample_size"]
 
@@ -139,17 +141,19 @@ class StaffingEffortTrainer:
         intercept = float(model.intercept_)
         raw_coeffs = {code: float(model.coef_[i]) for i, code in enumerate(cls.EFFORT_CRITERIA_CODES)}
 
+        finished_at = timezone.now()
         with connection.cursor() as cursor:
-            # 1. model_training_runs
+            # 1. model_training_runs с реальным временем обучения
             cursor.execute("""
                 INSERT INTO ai_staffing.model_training_runs (
                     run_status, model_type, algorithm, training_started_at, training_finished_at,
                     training_sample_size, validation_sample_size, feature_list, hyperparameters, created_by
                 ) VALUES (
-                    'completed', 'statistical', 'ridge', now() - interval '2 seconds', now(),
+                    'completed', 'statistical', 'ridge', %s, %s,
                     %s, %s, %s::jsonb, %s::jsonb, %s
                 ) RETURNING training_run_id;
             """, [
+                started_at, finished_at,
                 len(y_train), len(y_test),
                 json.dumps(cls.EFFORT_CRITERIA_CODES),
                 json.dumps({"alpha": 1.0}),
@@ -252,6 +256,7 @@ class StaffingEffortTrainer:
         Целевая переменная: on_time (0 или 1).
         Признаки: [K, P, T, Q, A, D].
         """
+        started_at = timezone.now()
         data = cls.fetch_training_data()
         sample_size = data["sample_size"]
 
@@ -261,12 +266,13 @@ class StaffingEffortTrainer:
         X = data["X_deadline"]
         y = data["y_deadline"]
 
-        unique_classes = np.unique(y)
+        unique_classes, class_counts = np.unique(y, return_counts=True)
         if len(unique_classes) < 2:
             raise ValueError("Выборка содержит только один класс сроков. Требуются как своевременные, так и задержанные задачи.")
 
+        can_stratify = len(y) >= 20 and int(np.min(class_counts)) >= 2
         X_train, X_test, y_train, y_test = train_test_split(
-            X, y, test_size=0.25, random_state=42, stratify=y if len(y) >= 20 else None
+            X, y, test_size=0.25, random_state=42, stratify=y if can_stratify else None
         )
 
         model = LogisticRegression(C=1.0, solver='lbfgs', max_iter=500)
@@ -275,29 +281,27 @@ class StaffingEffortTrainer:
         y_prob = model.predict_proba(X_test)[:, 1]
         y_pred = model.predict(X_test)
 
-        try:
-            auc = float(roc_auc_score(y_test, y_prob)) if len(np.unique(y_test)) > 1 else 0.70
-        except Exception:
-            auc = 0.70
-
+        auc = float(roc_auc_score(y_test, y_prob)) if len(np.unique(y_test)) > 1 else None
         brier = float(brier_score_loss(y_test, y_prob))
         acc = float(accuracy_score(y_test, y_pred))
 
-        gate_passed = bool(auc >= 0.55)
+        gate_passed = bool(auc is not None and auc >= 0.55)
         intercept = float(model.intercept_[0])
         raw_coeffs = {code: float(model.coef_[0][i]) for i, code in enumerate(cls.DEADLINE_CRITERIA_CODES)}
+        finished_at = timezone.now()
 
         with connection.cursor() as cursor:
-            # 1. model_training_runs
+            # 1. model_training_runs с реальным временем обучения
             cursor.execute("""
                 INSERT INTO ai_staffing.model_training_runs (
                     run_status, model_type, algorithm, training_started_at, training_finished_at,
                     training_sample_size, validation_sample_size, feature_list, hyperparameters, created_by
                 ) VALUES (
-                    'completed', 'statistical', 'logistic_regression', now() - interval '2 seconds', now(),
+                    'completed', 'statistical', 'logistic_regression', %s, %s,
                     %s, %s, %s::jsonb, %s::jsonb, %s
                 ) RETURNING training_run_id;
             """, [
+                started_at, finished_at,
                 len(y_train), len(y_test),
                 json.dumps(cls.DEADLINE_CRITERIA_CODES),
                 json.dumps({"penalty": "l2", "C": 1.0}),
@@ -350,12 +354,13 @@ class StaffingEffortTrainer:
                 ON CONFLICT (model_version_id, criterion_code) DO NOTHING;
             """, [model_version_id, intercept])
 
-            # 5. Метрики
+            # 5. Метрики (только реально вычисленные значения)
             metrics_to_store = [
-                ("roc_auc", auc),
                 ("brier_score", brier),
                 ("accuracy", acc),
             ]
+            if auc is not None:
+                metrics_to_store.append(("roc_auc", auc))
             for mname, mval in metrics_to_store:
                 cursor.execute("""
                     INSERT INTO ai_staffing.model_metrics (
@@ -377,7 +382,7 @@ class StaffingEffortTrainer:
             "sample_size": sample_size,
             "gate_passed": gate_passed,
             "metrics": {
-                "roc_auc": round(auc, 4),
+                "roc_auc": round(auc, 4) if auc is not None else None,
                 "brier_score": round(brier, 4),
                 "accuracy": round(acc, 4),
             },

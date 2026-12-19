@@ -221,24 +221,30 @@ class StaffingRetrainReadinessTestCase(StaffingMLBaseTestCase):
 
 class AdvisoryLockTestCase(TransactionTestCase):
     """
-    TASK A: Проверка advisory-lock для исключения гонок при автообучении.
+    TASK A: Проверка реального взаимоисключения advisory-lock между двумя независимыми DB-сессиями.
     """
 
     def test_advisory_lock_mutual_exclusion(self):
+        from django.db import connections
         lock_expr = "SELECT pg_try_advisory_lock(hashtext('staffing_auto_retrain'));"
         unlock_expr = "SELECT pg_advisory_unlock(hashtext('staffing_auto_retrain'));"
 
-        with connection.cursor() as cursor1:
-            cursor1.execute(lock_expr)
-            acquired1 = cursor1.fetchone()[0]
-            self.assertTrue(acquired1, "Первая сессия должна успешно захватить блокировку")
-
-            # В той же транзакции или другой сессии попытка взять lock
-            # Создаем отдельный курсор с той же сессией (pg_try_advisory_lock вернет True для той же сессии,
-            # но повторный pg_try_advisory_xact_lock или проверка разблокировки корректны)
-            cursor1.execute(unlock_expr)
-            released = cursor1.fetchone()[0]
-            self.assertTrue(released, "Блокировка должна быть освобождена")
+        # Создаём отдельное независимое соединение с той же тестовой БД
+        conn2_wrapper = connections.create_connection('default')
+        try:
+            with connection.cursor() as cursor1:
+                cursor1.execute(lock_expr)
+                self.assertTrue(cursor1.fetchone()[0], "Первая сессия должна захватить блокировку")
+                try:
+                    with conn2_wrapper.cursor() as cursor2:
+                        cursor2.execute(lock_expr)
+                        acquired2 = cursor2.fetchone()[0]
+                        self.assertFalse(acquired2, "Вторая сессия не должна захватить занятую блокировку")
+                finally:
+                    cursor1.execute(unlock_expr)
+                    self.assertTrue(cursor1.fetchone()[0], "Блокировка должна быть освобождена")
+        finally:
+            conn2_wrapper.close()
 
 
 class StaffingEffortTrainerIntegrationTestCase(StaffingMLBaseTestCase):
@@ -335,3 +341,282 @@ class CeleryTaskAndCommandTestCase(StaffingMLBaseTestCase):
             report = auto_retrain_staffing()
             self.assertEqual(report.get("status"), "skipped")
             self.assertEqual(report.get("reason"), "test_skip")
+
+
+class BalancedClassWeightTestCase(StaffingMLBaseTestCase):
+    """Проверка поддержки class_weight='balanced' и диагностики single-class предсказаний."""
+
+    def test_invalid_class_weight_raises(self):
+        with self.assertRaises(ValueError):
+            StaffingMLTrainer.train_new_version(auto_activate=False, class_weight="invalid")
+
+    def test_balanced_class_weight_is_persisted_and_returned(self):
+        X = np.array([
+            [0.9, 0.8, 0.9, 0.8, 0.9, 0.9],
+            [0.85, 0.7, 0.8, 0.85, 0.8, 0.9],
+            [0.8, 0.8, 0.8, 0.8, 0.85, 0.8],
+            [0.9, 0.9, 0.7, 0.9, 0.8, 0.85],
+            [0.75, 0.7, 0.8, 0.75, 0.7, 0.8],
+            [0.8, 0.75, 0.7, 0.8, 0.75, 0.75],
+            [0.85, 0.8, 0.85, 0.7, 0.8, 0.85],
+            [0.9, 0.85, 0.9, 0.8, 0.9, 0.8],
+            [0.7, 0.8, 0.7, 0.7, 0.75, 0.7],
+            [0.8, 0.7, 0.8, 0.75, 0.7, 0.8],
+            [0.82, 0.76, 0.82, 0.78, 0.74, 0.82],
+            [0.88, 0.82, 0.84, 0.86, 0.82, 0.88],
+            [0.2, 0.3, 0.2, 0.3, 0.2, 0.25],
+            [0.3, 0.2, 0.25, 0.2, 0.3, 0.2],
+            [0.25, 0.25, 0.3, 0.25, 0.2, 0.3],
+            [0.15, 0.2, 0.2, 0.2, 0.25, 0.15],
+        ], dtype=np.float64)
+        y = np.array([1] * 12 + [0] * 4, dtype=np.int32)
+        with patch.object(StaffingMLTrainer, 'fetch_training_data', return_value=(X, y, len(y))):
+            result = StaffingMLTrainer.train_new_version(
+                version_label='v_balanced_test',
+                auto_activate=False,
+                actor='test_runner',
+                class_weight='balanced',
+            )
+        self.assertEqual(result['status'], 'success')
+        self.assertEqual(result['class_weight'], 'balanced')
+        self.assertIn('single_class_warning', result)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT hyperparameters->>'class_weight' FROM ai_staffing.model_versions WHERE model_version_id = %s;",
+                [result['model_version_id']],
+            )
+            self.assertEqual(cursor.fetchone()[0], 'balanced')
+
+
+class DataIntegrityAndAnalyticsTestCase(StaffingMLBaseTestCase):
+    """Проверка достоверности данных: VIF, PSI, ECE, time_holdout, training_examples, analytics."""
+
+    def test_vif_psi_ece_helpers(self):
+        from matching.ml_trainer import compute_vif, compute_psi, compute_calibration_ece
+
+        X = np.array([
+            [0.9, 0.2, 0.8, 0.7, 0.6, 0.9],
+            [0.8, 0.4, 0.7, 0.8, 0.5, 0.8],
+            [0.6, 0.6, 0.5, 0.6, 0.7, 0.7],
+            [0.5, 0.8, 0.4, 0.5, 0.8, 0.6],
+            [0.3, 0.9, 0.3, 0.4, 0.9, 0.5],
+            [0.7, 0.3, 0.6, 0.7, 0.4, 0.7],
+            [0.4, 0.7, 0.5, 0.4, 0.6, 0.4],
+            [0.2, 0.8, 0.2, 0.3, 0.8, 0.3],
+            [0.85, 0.25, 0.75, 0.82, 0.55, 0.85],
+            [0.45, 0.65, 0.45, 0.48, 0.65, 0.45],
+        ], dtype=np.float64)
+        vif = compute_vif(X, StaffingMLTrainer.CRITERIA_CODES)
+        self.assertEqual(set(vif.keys()), set(StaffingMLTrainer.CRITERIA_CODES))
+        self.assertTrue(all(v is None or v >= 1.0 for v in vif.values()))
+
+        psi_same = compute_psi(X[:5, 0], X[:5, 0])
+        self.assertEqual(psi_same, 0.0)
+        ece = compute_calibration_ece(np.array([1, 0, 1, 0]), np.array([0.9, 0.1, 0.8, 0.2]))
+        self.assertIsNotNone(ece)
+        self.assertLess(ece, 0.2)
+
+    def test_analytics_and_time_holdout_endpoint(self):
+        from django.contrib.auth import get_user_model
+        from django.urls import resolve
+        from rest_framework.test import APIRequestFactory, force_authenticate
+
+        X = np.array([
+            [0.9, 0.8, 0.9, 0.8, 0.9, 0.9],
+            [0.85, 0.7, 0.8, 0.85, 0.8, 0.9],
+            [0.8, 0.8, 0.8, 0.8, 0.85, 0.8],
+            [0.2, 0.3, 0.2, 0.3, 0.2, 0.25],
+            [0.9, 0.9, 0.7, 0.9, 0.8, 0.85],
+            [0.75, 0.7, 0.8, 0.75, 0.7, 0.8],
+            [0.3, 0.2, 0.25, 0.2, 0.3, 0.2],
+            [0.8, 0.75, 0.7, 0.8, 0.75, 0.75],
+            [0.85, 0.8, 0.85, 0.7, 0.8, 0.85],
+            [0.25, 0.25, 0.3, 0.25, 0.2, 0.3],
+            [0.9, 0.85, 0.9, 0.8, 0.9, 0.8],
+            [0.7, 0.8, 0.7, 0.7, 0.75, 0.7],
+            [0.82, 0.76, 0.82, 0.78, 0.74, 0.82],
+            [0.15, 0.2, 0.2, 0.2, 0.25, 0.15],
+            [0.88, 0.82, 0.84, 0.86, 0.82, 0.88],
+            [0.22, 0.28, 0.22, 0.25, 0.25, 0.22],
+        ], dtype=np.float64)
+        y = np.array([1, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 1, 0, 1, 0], dtype=np.int32)
+        with patch.object(StaffingMLTrainer, 'fetch_training_data', return_value=(X, y, len(y))):
+            res = StaffingMLTrainer.train_new_version(
+                version_label='v_analytics_test',
+                auto_activate=False,
+                actor='test_runner',
+                class_weight='balanced',
+            )
+        self.assertIn('data_quality_report', res)
+        self.assertIsNotNone(res['data_quality_report'].get('time_holdout'))
+
+        User = get_user_model()
+        user = User(id=9999, username='analytics_pm', role='ADMIN', is_staff=True, is_active=True)
+        match = resolve('/api/matching/staffing-analytics/')
+        rf = APIRequestFactory()
+        req = rf.get('/api/matching/staffing-analytics/')
+        force_authenticate(req, user=user)
+        resp = match.func(req, *match.args, **match.kwargs)
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn('coefficient_history', resp.data)
+        self.assertIn('decision_breakdown', resp.data)
+        self.assertIn('latest_quality_report', resp.data)
+        self.assertIn('workload_distribution', resp.data)
+        self.assertIn('counts', resp.data)
+        self.assertIn('threshold', res)
+        self.assertIn('confusion_matrix', res)
+        self.assertIn('calibrated', res)
+
+    def test_catboost_algorithm_option_trains_and_persists(self):
+        X = np.array([
+            [0.9, 0.8, 0.9, 0.8, 0.9, 0.9],
+            [0.85, 0.7, 0.8, 0.85, 0.8, 0.9],
+            [0.8, 0.8, 0.8, 0.8, 0.85, 0.8],
+            [0.2, 0.3, 0.2, 0.3, 0.2, 0.25],
+            [0.9, 0.9, 0.7, 0.9, 0.8, 0.85],
+            [0.75, 0.7, 0.8, 0.75, 0.7, 0.8],
+            [0.3, 0.2, 0.25, 0.2, 0.3, 0.2],
+            [0.8, 0.75, 0.7, 0.8, 0.75, 0.75],
+            [0.85, 0.8, 0.85, 0.7, 0.8, 0.85],
+            [0.25, 0.25, 0.3, 0.25, 0.2, 0.3],
+            [0.9, 0.85, 0.9, 0.8, 0.9, 0.8],
+            [0.7, 0.8, 0.7, 0.7, 0.75, 0.7],
+            [0.82, 0.76, 0.82, 0.78, 0.74, 0.82],
+            [0.15, 0.2, 0.2, 0.2, 0.25, 0.15],
+            [0.88, 0.82, 0.84, 0.86, 0.82, 0.88],
+            [0.22, 0.28, 0.22, 0.25, 0.25, 0.22],
+        ], dtype=np.float64)
+        y = np.array([1, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 1, 0, 1, 0], dtype=np.int32)
+        with patch.object(StaffingMLTrainer, 'fetch_training_data', return_value=(X, y, len(y))):
+            res = StaffingMLTrainer.train_new_version(
+                version_label='v_cb_test',
+                auto_activate=False,
+                actor='test_runner',
+                class_weight='balanced',
+                calibrate=True,
+                algorithm='catboost',
+            )
+        self.assertEqual(res['status'], 'success')
+        self.assertIn(res['algorithm'], ('catboost', 'hist_gradient_boosting'))
+        self.assertTrue(res['calibrated'])
+
+
+class HistoricalSnapshotLeakageTestCase(TestCase):
+    """P1: Проверка отсутствия временной утечки в calculate_criteria_with_meta(as_of=...)."""
+
+    def setUp(self):
+        import datetime
+        from django.contrib.auth import get_user_model
+        from projects.models import Project
+        from workflows.models import WorkflowInstance, WorkflowTask
+        from matching.models import EmployeeProfile, ProjectParticipation
+        from matching.staffing_service import StaffingService
+
+        self.StaffingService = StaffingService
+        User = get_user_model()
+        self.user = User.objects.create_user(username='leak_test_dev', password='pw', role='DEVELOPER')
+        self.profile, _ = EmployeeProfile.objects.get_or_create(
+            user=self.user,
+            defaults={'position': 'Backend Developer', 'domain': 'FinTech'},
+        )
+        self.profile.domain = 'FinTech'
+        self.profile.save()
+        self.project = Project.objects.create(name='Leakage Test Project', domain='FinTech', status='ACTIVE')
+        self.wf = WorkflowInstance.objects.create(name='Main WF', project=self.project)
+        self.tz = datetime.timezone.utc
+
+        # Задача ДО as_of (2025-01-10 -> завершена в срок 2025-01-15)
+        self.past_task = WorkflowTask.objects.create(
+            workflow=self.wf,
+            name='Past on-time task',
+            task_type='DEVELOPMENT',
+            status='DONE',
+            assigned_to=self.user,
+            started_at=datetime.datetime(2025, 1, 10, 9, 0, tzinfo=self.tz),
+            due_date=datetime.datetime(2025, 1, 20, 18, 0, tzinfo=self.tz),
+            completed_at=datetime.datetime(2025, 1, 15, 18, 0, tzinfo=self.tz),
+        )
+        # Целевая задача (as_of = 2025-03-01) — специально завершена с опозданием!
+        self.target_task = WorkflowTask.objects.create(
+            workflow=self.wf,
+            name='Target late task',
+            task_type='DEVELOPMENT',
+            status='DONE',
+            assigned_to=self.user,
+            started_at=datetime.datetime(2025, 3, 1, 9, 0, tzinfo=self.tz),
+            due_date=datetime.datetime(2025, 3, 5, 18, 0, tzinfo=self.tz),
+            completed_at=datetime.datetime(2025, 3, 12, 18, 0, tzinfo=self.tz),
+        )
+        self.ProjectParticipation = ProjectParticipation
+        self.WorkflowTask = WorkflowTask
+        self.as_of = self.target_task.started_at
+
+    def test_future_history_does_not_change_snapshot(self):
+        import datetime
+
+        crit_before, _ = self.StaffingService.calculate_criteria_with_meta(
+            self.profile, self.target_task, as_of=self.as_of, exclude_task_id=self.target_task.id,
+        )
+        # Добавляем будущую просроченную задачу ПОСЛЕ as_of и будущую оценку проекта
+        self.WorkflowTask.objects.create(
+            workflow=self.wf,
+            name='Future late task',
+            task_type='DEVELOPMENT',
+            status='DONE',
+            assigned_to=self.user,
+            started_at=datetime.datetime(2025, 5, 1, 9, 0, tzinfo=self.tz),
+            due_date=datetime.datetime(2025, 5, 5, 18, 0, tzinfo=self.tz),
+            completed_at=datetime.datetime(2025, 5, 15, 18, 0, tzinfo=self.tz),
+        )
+        self.ProjectParticipation.objects.create(
+            employee=self.profile,
+            project=self.project,
+            role='Dev',
+            performance_score=0.2,
+            rated_at=datetime.datetime(2025, 6, 1, 12, 0, tzinfo=self.tz),
+        )
+        crit_after, _ = self.StaffingService.calculate_criteria_with_meta(
+            self.profile, self.target_task, as_of=self.as_of, exclude_task_id=self.target_task.id,
+        )
+        self.assertEqual(crit_before, crit_after)
+
+    def test_target_task_outcome_does_not_leak_into_d(self):
+        import datetime
+
+        # Сначала целевая задача опоздала (completed_at > due_date) -> D должна опираться только на past_task (1/1 = 1.0)
+        crit_late, meta_late = self.StaffingService.calculate_criteria_with_meta(
+            self.profile, self.target_task, as_of=self.as_of, exclude_task_id=self.target_task.id,
+        )
+        self.assertEqual(crit_late['D'], 1.0)
+        self.assertEqual(meta_late['deadline']['completed_with_dates'], 1)
+
+        # Меняем исход целевой задачи на completed_at <= due_date (раньше дедлайна)
+        self.target_task.completed_at = datetime.datetime(2025, 3, 2, 12, 0, tzinfo=self.tz)
+        self.target_task.save(update_fields=['completed_at'])
+        crit_ontime, meta_ontime = self.StaffingService.calculate_criteria_with_meta(
+            self.profile, self.target_task, as_of=self.as_of, exclude_task_id=self.target_task.id,
+        )
+        self.assertEqual(crit_late, crit_ontime)
+        self.assertEqual(meta_late['deadline']['completed_with_dates'], meta_ontime['deadline']['completed_with_dates'])
+
+    def test_past_tasks_included_and_reproducible(self):
+        crit1, meta1 = self.StaffingService.calculate_criteria_with_meta(
+            self.profile, self.target_task, as_of=self.as_of, exclude_task_id=self.target_task.id,
+        )
+        crit2, _ = self.StaffingService.calculate_criteria_with_meta(
+            self.profile, self.target_task, as_of=self.as_of, exclude_task_id=self.target_task.id,
+        )
+        self.assertEqual(crit1, crit2)
+        self.assertTrue(meta1['project']['in_project'])
+        self.assertEqual(meta1['task_type']['similar_done'], 1)
+        self.assertEqual(meta1['deadline']['completed_with_dates'], 1)
+        # Если сдвинуть as_of ДО past_task — прошлые задачи не учитываются и ставится prior D=0.60
+        import datetime
+        early_as_of = datetime.datetime(2024, 12, 1, 9, 0, tzinfo=self.tz)
+        crit_early, meta_early = self.StaffingService.calculate_criteria_with_meta(
+            self.profile, self.target_task, as_of=early_as_of, exclude_task_id=self.target_task.id,
+        )
+        self.assertEqual(crit_early['D'], 0.6)
+        self.assertTrue(meta_early['deadline']['is_prior'])
+        self.assertEqual(meta_early['task_type']['similar_done'], 0)
+        self.assertFalse(meta_early['project']['in_project'])

@@ -228,6 +228,31 @@ class WorkflowTaskSerializer(serializers.ModelSerializer):
     def get_is_overdue(self, obj):
         return obj.is_overdue
 
+    def validate(self, attrs):
+        workflow = attrs.get('workflow') or (self.instance.workflow if self.instance else None)
+        project_id = workflow.project_id if workflow else None
+
+        linked_wbs = attrs.get('linked_wbs_task')
+        if linked_wbs is not None and project_id is not None and linked_wbs.block.project_id != project_id:
+            raise serializers.ValidationError({
+                'linked_wbs_task': 'Связанная задача плана должна принадлежать тому же проекту.',
+            })
+
+        wbs_block = attrs.get('wbs_block')
+        if wbs_block is not None and project_id is not None and wbs_block.project_id != project_id:
+            raise serializers.ValidationError({
+                'wbs_block': 'Этап плана должен принадлежать тому же проекту.',
+            })
+
+        depends_on = attrs.get('depends_on')
+        if depends_on and workflow is not None:
+            foreign = [dep.id for dep in depends_on if dep.workflow_id != workflow.id]
+            if foreign:
+                raise serializers.ValidationError({
+                    'depends_on': 'Зависимости задачи должны принадлежать тому же процессу.',
+                })
+        return attrs
+
 
 class WorkflowInstanceSerializer(serializers.ModelSerializer):
     tasks = serializers.SerializerMethodField()

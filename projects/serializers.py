@@ -135,27 +135,6 @@ class ProjectSerializer(serializers.ModelSerializer):
         done_weight = calculate_done_weight(workflow_tasks)
         
         p = round((done_weight / total_weight) * 100)
-        
-        # Auto-update status logic based on execution
-        total_tasks_count = workflow_tasks.count()
-        overdue_tasks = workflow_tasks.filter(Q(status='ESCALATED') | Q(due_date__lt=timezone.now())).exclude(status='DONE').count()
-        
-        new_status = obj.status
-        if total_tasks_count == 0:
-            if obj.status not in ['ACTIVE', 'AT_RISK', 'COMPLETED']:
-                new_status = 'DRAFT'
-        elif p >= 100:
-            new_status = 'COMPLETED'
-        elif overdue_tasks > 0:
-            new_status = 'AT_RISK'
-        elif p > 0 and obj.status == 'DRAFT':
-            new_status = 'ACTIVE'
-            
-        # Вручную поставленные «На паузе» и «Отменён» автоматикой не перезаписываем
-        if new_status != obj.status and obj.status not in ('ON_HOLD', 'CANCELLED'):
-            obj.status = new_status
-            obj.save(update_fields=['status'])
-            
         return min(p, 100)
 
     def create(self, validated_data):

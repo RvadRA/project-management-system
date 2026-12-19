@@ -10,8 +10,9 @@ from .embeddings import build_provider
 from .io import make_run_id, sha256_bytes, write_csv, write_json, write_jsonl
 from .llm import PROMPT_VERSION
 from .methods import (
-    METHOD_RULES, BaseMethod, DirectLLMMethod, EmbeddingMethod, HybridMethod,
-    MethodResult, MethodUnavailable, PopularityMethod, RandomMethod, RuleMethod,
+    METHOD_RULES, BaseMethod, DirectLLMMethod, EmbeddingMethod, GBDTRankerMethod,
+    HybridMethod, MLRankerMethod, MethodResult, MethodUnavailable, PopularityMethod,
+    RandomMethod, RuleMethod,
 )
 from .metrics import calculate_by_scenario, calculate_metrics, explanation_factuality, rank_of, ndcg_at_3
 from .rules import filter_candidates
@@ -63,6 +64,10 @@ def _build_methods(methods: Sequence[str], seed: int, provider_name: str,
             registry[method] = HybridMethod(provider, seed)
         elif method == "direct_llm":
             registry[method] = DirectLLMMethod(llm_model, timeout=llm_timeout, seed=seed)
+        elif method == "ml_logreg":
+            registry[method] = MLRankerMethod(seed)
+        elif method == "gbdt_balanced":
+            registry[method] = GBDTRankerMethod(seed)
         else:
             raise ValueError(f"Unknown method: {method}")
     return registry
@@ -173,6 +178,25 @@ def _pairwise_agreement(rows: Sequence[Dict[str, object]]) -> Dict[str, Dict[str
     return result
 
 
+def _env_metadata() -> Dict[str, object]:
+    import importlib.metadata
+    import subprocess
+    git_commit = None
+    try:
+        git_commit = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, text=True, timeout=3
+        ).strip()
+    except Exception:
+        git_commit = None
+    versions: Dict[str, object] = {}
+    for pkg in ("scikit-learn", "catboost", "numpy"):
+        try:
+            versions[pkg] = importlib.metadata.version(pkg)
+        except importlib.metadata.PackageNotFoundError:
+            versions[pkg] = None
+    return {"git_commit": git_commit, "packages": versions}
+
+
 def run_experiment(dataset: Dataset, dataset_dir: Path, methods: Sequence[str],
                    seed: int = 42, limit: int | None = None,
                    output_root: Path = Path("experiments/results"),
@@ -189,7 +213,11 @@ def run_experiment(dataset: Dataset, dataset_dir: Path, methods: Sequence[str],
     embedding_meta = {}
     if "embedding" in methods or "hybrid" in methods:
         provider = registry["embedding"].provider if "embedding" in methods else registry["hybrid"].provider
-        embedding_meta = provider.metadata()
+        embedding_meta = dict(provider.metadata())
+        if embedding_meta.get("dimensions") is None and embedding_meta.get("provider") == "ollama":
+            model_name = str(embedding_meta.get("model") or "")
+            if "qwen3-embedding:0.6b" in model_name:
+                embedding_meta["dimensions"] = 1024
 
     rows: List[Dict[str, object]] = []
     ranking_rows: List[Dict[str, object]] = []
@@ -287,6 +315,7 @@ def run_experiment(dataset: Dataset, dataset_dir: Path, methods: Sequence[str],
         "target_task_count": sum(1 for task in tasks if task.target_employee_id),
         "no_target_task_count": sum(1 for task in tasks if not task.target_employee_id),
         "embedding_provider": embedding_meta or None,
+        "environment": _env_metadata(),
         "llm_model": llm_model if "direct_llm" in methods else None,
         "llm_prompt_version": PROMPT_VERSION if "direct_llm" in methods else None,
         "method_rules": {method: METHOD_RULES[method] for method in methods},

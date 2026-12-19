@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Search, Zap, ChevronRight, UserPlus, X, Plus, Edit2, Trash2, Save, Star } from 'lucide-react';
 import { useAppContext, type Employee } from '../context/AppContext';
@@ -69,6 +69,15 @@ const freeFromLabel = (emp: Employee) => {
   return 'после ' + new Date(ends[ends.length - 1]).toLocaleDateString('ru-RU');
 };
 
+const PROJECT_STATUS_META: Record<string, { label: string; className: string }> = {
+  ACTIVE: { label: 'В работе', className: 'text-emerald-300 bg-emerald-500/10 border border-emerald-500/25' },
+  AT_RISK: { label: 'Под риском', className: 'text-amber-300 bg-amber-500/10 border border-amber-500/25' },
+  ON_HOLD: { label: 'На паузе', className: 'text-slate-300 bg-slate-700/40 border border-slate-600/40' },
+  DRAFT: { label: 'Черновик', className: 'text-slate-400 bg-slate-800/60 border border-slate-700/60' },
+  COMPLETED: { label: 'Завершён', className: 'text-sky-300 bg-sky-500/10 border border-sky-500/25' },
+  CANCELLED: { label: 'Отменён', className: 'text-rose-300 bg-rose-500/10 border border-rose-500/25' },
+};
+
 export default function Team() {
   const { employees, projects, skills, domains, createEmployee, updateEmployee, deleteEmployee, addSkillToEmployee, deleteEmployeeSkill, addCertificateToEmployee, deleteEmployeeCertificate, addUnavailabilityToEmployee, deleteEmployeeUnavailability, extractError, refreshData } = useAppContext();
   const navigate = useNavigate();
@@ -79,6 +88,40 @@ export default function Team() {
   const [activeTab, setActiveTab] = useState<'members' | 'availability'>('members');
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<Employee | null>(null);
+  // Ширина правой карточки сотрудника (изменяется перетаскиванием мыши за левый край)
+  const [drawerWidth, setDrawerWidth] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('team_drawer_width'));
+    return Number.isFinite(saved) && saved >= 300 && saved <= 680 ? saved : 360;
+  });
+  const resizingRef = useRef(false);
+
+  useEffect(() => {
+    const onMouseMove = (e: MouseEvent) => {
+      if (!resizingRef.current) return;
+      const next = Math.min(680, Math.max(300, window.innerWidth - e.clientX));
+      setDrawerWidth(next);
+      localStorage.setItem('team_drawer_width', String(next));
+    };
+    const onMouseUp = () => {
+      if (!resizingRef.current) return;
+      resizingRef.current = false;
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
+  }, []);
+
+  const startResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    resizingRef.current = true;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+  };
   // Проект, по которому открыт разбор «что сотрудник сделал»
   const [contributionProject, setContributionProject] = useState<number | null>(null);
   // Разбор по проекту открыт глобальным ролям, самому сотруднику и тем, кто видит все задачи проекта
@@ -442,7 +485,18 @@ export default function Team() {
 
       {/* Detail panel */}
       {selected && (
-        <div className="w-80 border-l border-slate-800 bg-slate-900/50 p-6 overflow-y-auto flex-shrink-0 sticky top-0 h-full">
+        <div
+          className="relative border-l border-slate-800 bg-slate-900/50 p-6 overflow-y-auto flex-shrink-0 sticky top-0 h-full"
+          style={{ width: drawerWidth }}
+        >
+          {/* Ручка изменения ширины панели мышью */}
+          <div
+            onMouseDown={startResize}
+            role="separator"
+            aria-orientation="vertical"
+            title="Потяните влево/вправо, чтобы изменить ширину панели"
+            className="absolute left-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-violet-500/50 active:bg-violet-500 transition-colors z-10"
+          />
           <div className="flex justify-between items-center mb-6">
             <button 
               onClick={() => { setSelected(null); setIsEditing(false); }}
@@ -540,32 +594,63 @@ export default function Team() {
             )}
           </div>
 
-          {/* Current Projects */}
-          {selected.memberships?.length > 0 && (
-            <div className="mb-6">
-              <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">Текущие проекты</h3>
-              <div className="space-y-2">
-                {selected.memberships.map(m => (
-                  <button
-                    key={m.id} type="button" onClick={() => setContributionProject(m.project)}
-                    disabled={!canOpenContribution(m.project)}
-                    title={canOpenContribution(m.project) ? 'Задачи сотрудника в этом проекте и сроки' : 'Задачи видны участникам проекта с правом «Все задачи»'}
-                    className="w-full text-left p-2.5 bg-slate-800/40 border border-slate-800 rounded-lg enabled:hover:border-violet-500/40 disabled:cursor-default transition-colors"
-                  >
-                    <div className="flex justify-between items-start gap-2">
-                      <p className="text-xs font-bold text-slate-200 truncate">{m.project_name}</p>
-                      <span className="text-[9px] font-bold text-violet-400 bg-violet-500/10 px-1.5 py-0.5 rounded uppercase flex-shrink-0">
-                        {memberPositionLabel(m)}
-                      </span>
-                    </div>
+          {/* Projects split by actual status */}
+          {selected.memberships?.length > 0 && (() => {
+            const enriched = selected.memberships.map(m => {
+              const prj = projects.find(p => p.id === m.project);
+              const status = prj?.status || 'ACTIVE';
+              const isFinished = status === 'COMPLETED' || status === 'CANCELLED';
+              return { m, status, isFinished };
+            });
+            const activeProjects = enriched.filter(x => !x.isFinished);
+            const finishedProjects = enriched.filter(x => x.isFinished);
+            const renderProjectCard = ({ m, status }: { m: typeof selected.memberships[number]; status: string }) => {
+              const stMeta = PROJECT_STATUS_META[status] ?? PROJECT_STATUS_META.ACTIVE;
+              return (
+                <button
+                  key={m.id} type="button" onClick={() => setContributionProject(m.project)}
+                  disabled={!canOpenContribution(m.project)}
+                  title={canOpenContribution(m.project) ? 'Задачи сотрудника в этом проекте и сроки' : 'Задачи видны участникам проекта с правом «Все задачи»'}
+                  className="w-full text-left p-2.5 bg-slate-800/40 border border-slate-800 rounded-lg enabled:hover:border-violet-500/40 disabled:cursor-default transition-colors"
+                >
+                  <div className="flex justify-between items-start gap-2">
+                    <p className="text-xs font-bold text-slate-200 truncate">{m.project_name}</p>
+                    <span className="text-[9px] font-bold text-violet-400 bg-violet-500/10 px-1.5 py-0.5 rounded uppercase flex-shrink-0">
+                      {memberPositionLabel(m)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 mt-1.5">
+                    <span className={`text-[9px] font-semibold px-1.5 py-0.5 rounded ${stMeta.className}`}>
+                      {stMeta.label}
+                    </span>
                     {canOpenContribution(m.project) && (
-                      <p className="text-[10px] text-slate-500 mt-1 flex items-center gap-1">Задачи и сроки <ChevronRight size={10} /></p>
+                      <span className="text-[10px] text-slate-500 flex items-center gap-1">Задачи и сроки <ChevronRight size={10} /></span>
                     )}
-                  </button>
-                ))}
+                  </div>
+                </button>
+              );
+            };
+            return (
+              <div className="mb-6 space-y-4">
+                {activeProjects.length > 0 && (
+                  <div>
+                    <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2.5">
+                      Текущие проекты ({activeProjects.length})
+                    </h3>
+                    <div className="space-y-2">{activeProjects.map(renderProjectCard)}</div>
+                  </div>
+                )}
+                {finishedProjects.length > 0 && (
+                  <div>
+                    <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2.5">
+                      Завершённые проекты ({finishedProjects.length})
+                    </h3>
+                    <div className="space-y-2 opacity-90">{finishedProjects.map(renderProjectCard)}</div>
+                  </div>
+                )}
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* Skills */}
           <div className="mb-4">
