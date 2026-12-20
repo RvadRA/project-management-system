@@ -59,6 +59,12 @@ METHOD_RULES: Dict[str, str] = {
         "filter and leakage-free strictly prior history features; combined "
         "0.5*rule + 0.5*P(on_time); falls back to rule score if < 10 samples or 1 class."
     ),
+    "ltr_catboost": (
+        "Learning to Rank (CatBoostRanker with YetiRank loss on strictly prior "
+        "task-grouped history, plus TreeSHAP feature contributions): same hard filter; "
+        "combined 0.5*rule + 0.5*sigmoid(ltr_score); falls back to rule score if "
+        "catboost is unavailable or < 10 samples."
+    ),
 }
 
 
@@ -660,7 +666,8 @@ class GBDTRankerMethod(MLRankerMethod):
             )
             clf.fit(X_train, y_train)
 
-        ranked: List[RankedCandidate] = []
+        vecs = []
+        probs = []
         for item in filtered.eligible:
             history = history_at(item.employee, task.assigned_at, excluded)
             vec = self._feature_vector(
@@ -670,23 +677,45 @@ class GBDTRankerMethod(MLRankerMethod):
                 prior_history=history,
                 availability_score=item.availability,
             )
-            prob = float(clf.predict_proba([vec])[0][1])
+            vecs.append(vec)
+            probs.append(float(clf.predict_proba([vec])[0][1]))
+
+        shap_rows = None
+        if has_catboost and vecs:
+            try:
+                from catboost import Pool
+                shap_raw = clf.get_feature_importance(Pool(vecs), type="ShapValues")
+                shap_rows = shap_raw.tolist() if hasattr(shap_raw, "tolist") else shap_raw
+            except Exception:
+                shap_rows = None
+
+        feat_names = ["skill_cov", "domain_match", "prior_vol", "on_time_rate", "availability"]
+        ranked: List[RankedCandidate] = []
+        for idx, (item, prob) in enumerate(zip(filtered.eligible, probs)):
             combined = 0.5 * item.total_score + 0.5 * prob
             explanation = (
                 item.explanation
                 + f" Прогноз ML ({algo_name}, n={len(y_train)}): {prob:.0%} вероятность выполнения в срок."
             )
+            details = {
+                "gbdt_on_time_prob": round(prob, 6),
+                "rule_score": round(item.total_score, 6),
+                "formula": "0.5*rule+0.5*gbdt_on_time_prob",
+                "algorithm": algo_name,
+                "samples": len(y_train),
+            }
+            if shap_rows and idx < len(shap_rows):
+                row_vals = shap_rows[idx]
+                details["tree_shap"] = {
+                    fname: round(float(row_vals[f_idx]), 6)
+                    for f_idx, fname in enumerate(feat_names)
+                    if f_idx < len(row_vals) - 1
+                }
             ranked.append(RankedCandidate(
                 employee_id=item.employee.id,
                 score=round(combined, 6),
                 explanation=explanation,
-                details={
-                    "gbdt_on_time_prob": round(prob, 6),
-                    "rule_score": round(item.total_score, 6),
-                    "formula": "0.5*rule+0.5*gbdt_on_time_prob",
-                    "algorithm": algo_name,
-                    "samples": len(y_train),
-                },
+                details=details,
                 source="gbdt_balanced",
             ))
         ranked.sort(key=lambda row: (row.score, row.employee_id), reverse=True)
@@ -698,8 +727,147 @@ class GBDTRankerMethod(MLRankerMethod):
             latency_ms=round((time.perf_counter() - started) * 1000, 2),
             meta={
                 "algorithm": algo_name,
-                "class_weight": "balanced",
                 "samples": len(y_train),
-                "positive_rate": round(sum(y_train) / len(y_train), 4),
             },
+        )
+
+
+class CatBoostLTRMethod(MLRankerMethod):
+    """Leakage-free Learning to Rank (CatBoostRanker YetiRank + TreeSHAP)."""
+
+    name = "ltr_catboost"
+
+    def run(self, task: Task, employees: Sequence[Employee],
+            excluded_task_ids: Iterable[str] = ()) -> MethodResult:
+        import importlib.util
+        import math
+
+        started = time.perf_counter()
+        excluded = self._excluded(task, excluded_task_ids)
+        filtered = filter_candidates(task, employees, excluded)
+        if not filtered.eligible:
+            return MethodResult(
+                method=self.name, eligible=[], excluded=filtered.excluded,
+                latency_ms=round((time.perf_counter() - started) * 1000, 2),
+                meta={"algorithm": "catboost_yetirank", "samples": 0},
+            )
+
+        # Группируем исторические записи по дате/задаче (только до task.assigned_at)
+        rows = []
+        for employee in employees:
+            history = sorted(
+                history_at(employee, task.assigned_at, excluded),
+                key=lambda row: row.completed_at,
+            )
+            for idx, record in enumerate(history):
+                earlier = history[:idx]
+                vec = self._feature_vector(
+                    employee=employee,
+                    req_skill_names=record.skills,
+                    domain=record.domain,
+                    prior_history=earlier,
+                    availability_score=0.5,
+                )
+                rel = 2.0 if (record.on_time and getattr(record, "quality", 1.0) >= 0.75) else (1.0 if record.on_time else 0.0)
+                group_key = f"{record.domain}:{record.completed_at[:10]}"
+                rows.append((group_key, vec, rel))
+
+        # CatBoostRanker требует минимум 2 элемента в группе и >= 10 строк
+        from collections import defaultdict
+        grouped = defaultdict(list)
+        for gkey, vec, rel in rows:
+            grouped[gkey].append((vec, rel))
+        X_train, y_train, g_train = [], [], []
+        for gkey in sorted(grouped.keys()):
+            items = grouped[gkey]
+            if len(items) < 2:
+                continue
+            for vec, rel in items:
+                X_train.append(vec)
+                y_train.append(rel)
+                g_train.append(gkey)
+
+        has_catboost = importlib.util.find_spec("catboost") is not None
+        if not has_catboost or len(y_train) < self.MIN_SAMPLES or len(set(y_train)) < 2:
+            ranked = [
+                RankedCandidate(
+                    employee_id=item.employee.id,
+                    score=item.total_score,
+                    explanation=item.explanation + " (LTR fallback: недостаточно сгруппированной истории.)",
+                    details=item.to_dict(),
+                    source="ltr_fallback",
+                )
+                for item in filtered.eligible
+            ]
+            return MethodResult(
+                method=self.name,
+                ranked=ranked,
+                eligible=[item.employee.id for item in filtered.eligible],
+                excluded=filtered.excluded,
+                latency_ms=round((time.perf_counter() - started) * 1000, 2),
+                meta={"algorithm": "catboost_yetirank", "fallback": "rule_baseline", "samples": len(y_train)},
+            )
+
+        from catboost import CatBoostRanker, Pool
+        train_pool = Pool(data=X_train, label=y_train, group_id=g_train)
+        ranker = CatBoostRanker(
+            iterations=80, depth=4, learning_rate=0.08,
+            loss_function="YetiRank", random_seed=self.seed, verbose=0,
+        )
+        ranker.fit(train_pool)
+
+        req_names = [item.name for item in task.required_skills]
+        vecs = [
+            self._feature_vector(
+                employee=item.employee,
+                req_skill_names=req_names,
+                domain=task.domain,
+                prior_history=history_at(item.employee, task.assigned_at, excluded),
+                availability_score=item.availability,
+            )
+            for item in filtered.eligible
+        ]
+        pred_pool = Pool(data=vecs, group_id=["target"] * len(vecs))
+        raw_scores = [float(x) for x in ranker.predict(pred_pool)]
+        try:
+            shap_raw = ranker.get_feature_importance(pred_pool, type="ShapValues")
+            shap_rows = shap_raw.tolist() if hasattr(shap_raw, "tolist") else shap_raw
+        except Exception:
+            shap_rows = None
+
+        feat_names = ["skill_cov", "domain_match", "prior_vol", "on_time_rate", "availability"]
+        ranked: List[RankedCandidate] = []
+        for idx, (item, raw_s) in enumerate(zip(filtered.eligible, raw_scores)):
+            ltr_prob = 1.0 / (1.0 + math.exp(-max(-10.0, min(10.0, raw_s))))
+            combined = 0.5 * item.total_score + 0.5 * ltr_prob
+            details = {
+                "ltr_raw_score": round(raw_s, 6),
+                "ltr_norm_score": round(ltr_prob, 6),
+                "rule_score": round(item.total_score, 6),
+                "formula": "0.5*rule+0.5*sigmoid(ltr_score)",
+                "algorithm": "catboost_yetirank",
+                "samples": len(y_train),
+            }
+            if shap_rows and idx < len(shap_rows):
+                row_vals = shap_rows[idx]
+                details["tree_shap"] = {
+                    fname: round(float(row_vals[f_idx]), 6)
+                    for f_idx, fname in enumerate(feat_names)
+                    if f_idx < len(row_vals) - 1
+                }
+            ranked.append(RankedCandidate(
+                employee_id=item.employee.id,
+                score=round(combined, 6),
+                explanation=item.explanation + f" LTR (CatBoost YetiRank, n={len(y_train)}): балл {ltr_prob:.0%}.",
+                details=details,
+                source="ltr_catboost",
+            ))
+        ranked.sort(key=lambda row: (row.score, row.employee_id), reverse=True)
+        return MethodResult(
+            method=self.name,
+            ranked=ranked,
+            eligible=[item.employee.id for item in filtered.eligible],
+            excluded=filtered.excluded,
+            latency_ms=round((time.perf_counter() - started) * 1000, 2),
+            meta={"algorithm": "catboost_yetirank", "samples": len(y_train)},
         )

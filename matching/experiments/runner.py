@@ -10,9 +10,9 @@ from .embeddings import build_provider
 from .io import make_run_id, sha256_bytes, write_csv, write_json, write_jsonl
 from .llm import PROMPT_VERSION
 from .methods import (
-    METHOD_RULES, BaseMethod, DirectLLMMethod, EmbeddingMethod, GBDTRankerMethod,
-    HybridMethod, MLRankerMethod, MethodResult, MethodUnavailable, PopularityMethod,
-    RandomMethod, RuleMethod,
+    METHOD_RULES, BaseMethod, CatBoostLTRMethod, DirectLLMMethod, EmbeddingMethod,
+    GBDTRankerMethod, HybridMethod, MLRankerMethod, MethodResult, MethodUnavailable,
+    PopularityMethod, RandomMethod, RuleMethod,
 )
 from .metrics import calculate_by_scenario, calculate_metrics, explanation_factuality, rank_of, ndcg_at_3
 from .rules import filter_candidates
@@ -68,6 +68,8 @@ def _build_methods(methods: Sequence[str], seed: int, provider_name: str,
             registry[method] = MLRankerMethod(seed)
         elif method == "gbdt_balanced":
             registry[method] = GBDTRankerMethod(seed)
+        elif method == "ltr_catboost":
+            registry[method] = CatBoostLTRMethod(seed)
         else:
             raise ValueError(f"Unknown method: {method}")
     return registry

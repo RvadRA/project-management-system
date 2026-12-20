@@ -137,8 +137,36 @@ class WorkloadEntry(models.Model):
     load_percent = models.IntegerField(default=100, help_text="Процент загрузки 0-100")
     note = models.CharField(max_length=255, blank=True)  # напр. "Отпуск"
 
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+        WorkloadEntryHistory.objects.create(
+            workload_entry=self,
+            employee=self.employee,
+            start_date=self.start_date,
+            end_date=self.end_date,
+            load_percent=self.load_percent,
+            note=self.note,
+        )
+
     def __str__(self):
         return f"{self.employee} | {self.start_date}–{self.end_date} ({self.load_percent}%)"
+
+
+class WorkloadEntryHistory(models.Model):
+    """Версионная история изменений загрузки сотрудника для точного as_of-восстановления."""
+    workload_entry = models.ForeignKey(WorkloadEntry, on_delete=models.CASCADE, related_name='history')
+    employee = models.ForeignKey(EmployeeProfile, on_delete=models.CASCADE, related_name='workload_history')
+    start_date = models.DateField()
+    end_date = models.DateField()
+    load_percent = models.IntegerField()
+    note = models.CharField(max_length=255, blank=True)
+    recorded_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-recorded_at']
+        indexes = [
+            models.Index(fields=['employee', 'recorded_at']),
+        ]
 
 
 class ProjectParticipation(models.Model):
@@ -221,3 +249,38 @@ class EmployeeExperienceEmbedding(models.Model):
     source_hash = models.CharField(max_length=64)
     vector = models.JSONField(default=list)
     updated_at = models.DateTimeField(auto_now=True)
+
+
+class ProjectModule(models.Model):
+    """Архитектурный модуль проекта и его технологический стек."""
+    project = models.ForeignKey('projects.Project', on_delete=models.CASCADE, related_name='modules')
+    name = models.CharField(max_length=150)
+    architecture = models.CharField(max_length=150, blank=True)
+    tech_stack = models.JSONField(default=list, blank=True)
+    description = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ('project', 'name')
+        ordering = ['project', 'name']
+
+    def __str__(self):
+        return f"{self.project.name} / {self.name}"
+
+
+class EmployeeTaskContribution(models.Model):
+    """Вклад каждого участника при командном выполнении задачи и учёт внешних факторов."""
+    task = models.ForeignKey('workflows.WorkflowTask', on_delete=models.CASCADE, related_name='contributions')
+    employee = models.ForeignKey(EmployeeProfile, on_delete=models.CASCADE, related_name='task_contributions')
+    role = models.CharField(max_length=100, blank=True)
+    contribution_share = models.FloatField(default=1.0, help_text="Доля вклада от 0.0 до 1.0")
+    scope_changed = models.BooleanField(default=False, help_text="Подтверждённое изменение объёма задачи")
+    external_blocker = models.BooleanField(default=False, help_text="Внешняя блокировка не по вине исполнителя")
+    notes = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ('task', 'employee')
+
+    def __str__(self):
+        return f"{self.task_id} -> {self.employee} ({self.contribution_share:.0%})"

@@ -712,3 +712,108 @@ class TaskAnalysisAndRagTestCase(TestCase):
             self.assertEqual(docs[0]['id'], 7)
             self.assertEqual(docs[0]['title'], 'API Guide')
 
+
+class ExtendedThesisFeaturesTestCase(StaffingMLBaseTestCase):
+    """Проверка WorkloadEntryHistory, EmployeeTaskContribution, ProjectModule, квантилей и vector_store."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        with connection.cursor() as cur:
+            cur.execute("SET search_path TO public, ai_staffing;")
+
+    def test_workload_history_as_of_and_excused_delay(self):
+        import datetime
+        from django.contrib.auth import get_user_model
+        from django.utils import timezone
+        from projects.models import Project
+        from workflows.models import WorkflowInstance, WorkflowTask
+        from matching.models import (
+            EmployeeProfile, EmployeeTaskContribution, ProjectModule,
+            WorkloadEntry, WorkloadEntryHistory,
+        )
+        from matching.staffing_service import StaffingService
+
+        User = get_user_model()
+        user = User.objects.create_user(username='ext_thesis_user', password='x', first_name='Test', last_name='User')
+        profile, _ = EmployeeProfile.objects.get_or_create(user=user, defaults={'position': 'Backend Dev', 'domain': 'FinTech'})
+        project = Project.objects.create(name='Ext Proj', domain='FinTech')
+        workflow = WorkflowInstance.objects.create(name='Ext WF', project=project)
+
+        tz = timezone.get_current_timezone()
+        as_of = datetime.datetime(2025, 6, 1, 9, 0, tzinfo=tz)
+
+        we = WorkloadEntry.objects.create(
+            employee=profile,
+            project=project,
+            start_date=datetime.date(2025, 5, 25),
+            end_date=datetime.date(2025, 6, 10),
+            load_percent=20,
+        )
+        WorkloadEntryHistory.objects.filter(workload_entry=we).update(
+            recorded_at=datetime.datetime(2025, 5, 20, 10, 0, tzinfo=tz)
+        )
+        # Меняем загрузку ПОСЛЕ as_of на 90%
+        we.load_percent = 90
+        we.save()
+        WorkloadEntryHistory.objects.filter(workload_entry=we, load_percent=90).update(
+            recorded_at=datetime.datetime(2025, 6, 5, 10, 0, tzinfo=tz)
+        )
+
+        # Просроченная задача с external_blocker=True не должна портить D
+        late_task = WorkflowTask.objects.create(
+            workflow=workflow,
+            name='Blocked Task',
+            assigned_to=user,
+            status='DONE',
+            due_date=datetime.datetime(2025, 5, 10, 12, 0, tzinfo=tz),
+            completed_at=datetime.datetime(2025, 5, 15, 12, 0, tzinfo=tz),
+        )
+        EmployeeTaskContribution.objects.create(
+            task=late_task,
+            employee=profile,
+            contribution_share=0.5,
+            external_blocker=True,
+        )
+        ProjectModule.objects.create(
+            project=project,
+            name='Core API',
+            architecture='Microservices',
+            tech_stack=['Python', 'PostgreSQL'],
+        )
+
+        target = WorkflowTask.objects.create(
+            workflow=workflow,
+            name='New Task',
+            due_date=datetime.datetime(2025, 6, 10, 12, 0, tzinfo=tz),
+        )
+        crit, _ = StaffingService.calculate_criteria_with_meta(
+            profile, target, as_of=as_of, exclude_task_id=target.id,
+        )
+        self.assertGreaterEqual(crit['A'], 0.7)
+        self.assertEqual(crit['D'], 0.6)  # единственная просрочка исключена из-за external_blocker
+
+    def test_predict_effort_quantiles_and_vector_cache(self):
+        from matching.staffing_service import StaffingService
+        from matching.vector_store import get_or_create_embeddings
+
+        eff = StaffingService.predict_effort(
+            {"K": 0.9, "P": 0.8, "T": 0.8, "Q": 0.8, "A": 0.7, "D": 0.8},
+            planned_hours=20.0,
+        )
+        self.assertIn("effort_p10_hours", eff)
+        self.assertIn("effort_p50_hours", eff)
+        self.assertIn("effort_p90_hours", eff)
+        self.assertLessEqual(eff["effort_p10_hours"], eff["effort_p50_hours"])
+        self.assertLessEqual(eff["effort_p50_hours"], eff["effort_p90_hours"])
+
+        fake_vec = [0.1] * 1024
+        with patch('matching.ai.embedding_batch', return_value=[fake_vec]) as mock_emb:
+            v1 = get_or_create_embeddings([('test_doc', 'doc-1', 'Django REST API guide')], model_name='test-embed')
+            self.assertEqual(mock_emb.call_count, 1)
+            self.assertIn('doc-1', v1)
+            v2 = get_or_create_embeddings([('test_doc', 'doc-1', 'Django REST API guide')], model_name='test-embed')
+            self.assertEqual(mock_emb.call_count, 1)  # второй вызов из PostgreSQL-кэша!
+            self.assertEqual(len(v2['doc-1']), 1024)
+
+

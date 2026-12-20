@@ -941,17 +941,20 @@ def search_materials(user, question, limit=5):
 
     doc_texts = [_material_text(m) for m in materials]
 
-    # Семантический векторный поиск через Ollama
+    # Семантический векторный поиск через Ollama + персистентный кэш PostgreSQL
     q_vector = None
     doc_vectors = {}
     try:
         from matching.ai import embedding_batch
-        batch_inputs = [question] + [text[:500] for text in doc_texts]
-        vectors = embedding_batch(batch_inputs)
-        if vectors and len(vectors) == len(batch_inputs):
-            q_vector = vectors[0]
-            for m, v in zip(materials, vectors[1:]):
-                doc_vectors[m.id] = v
+        from matching.vector_store import get_or_create_embeddings
+        q_vecs = embedding_batch([question[:1000]])
+        if q_vecs:
+            q_vector = q_vecs[0]
+        mat_items = [('knowledge_material', str(m.id), text[:1500]) for m, text in zip(materials, doc_texts)]
+        cached_vecs = get_or_create_embeddings(mat_items)
+        for m in materials:
+            if str(m.id) in cached_vecs:
+                doc_vectors[m.id] = cached_vecs[str(m.id)]
     except Exception:
         # Плавный fallback при недоступности модели эмбеддингов
         pass

@@ -10,8 +10,9 @@ from django.utils import timezone
 
 from matching.capacity import holidays_for, period_capacity, workday_hours
 from matching.models import (
-    EmployeeProfile, EmployeeSkill, EmployeeUnavailability,
-    ProjectParticipation, Skill, WorkloadEntry
+    EmployeeProfile, EmployeeSkill, EmployeeTaskContribution,
+    EmployeeUnavailability, ProjectModule, ProjectParticipation,
+    Skill, WorkloadEntry, WorkloadEntryHistory,
 )
 from workflows.models import WorkflowTask
 from projects.models import Project, Task
@@ -292,8 +293,19 @@ class StaffingService:
             ratio = predicted_hours / planned
             risk_pct = max(0.0, (ratio - 1.0) * 100.0)
 
+            q_res = (effort_model.get("hyperparameters") or {}).get("quantile_residuals") or {}
+            q10 = float(q_res.get("q10", -0.18))
+            q50 = float(q_res.get("q50", 0.0))
+            q90 = float(q_res.get("q90", 0.22))
+            p10_hours = max(0.5, min(planned * math.exp(max(-3.0, min(3.0, log_ratio + q10))), planned * 5.0))
+            p50_hours = max(0.5, min(planned * math.exp(max(-3.0, min(3.0, log_ratio + q50))), planned * 5.0))
+            p90_hours = max(0.5, min(planned * math.exp(max(-3.0, min(3.0, log_ratio + q90))), planned * 5.0))
+
             return {
                 "predicted_effort_hours": round(predicted_hours, 1),
+                "effort_p10_hours": round(p10_hours, 1),
+                "effort_p50_hours": round(p50_hours, 1),
+                "effort_p90_hours": round(p90_hours, 1),
                 "effort_ratio": round(ratio, 2),
                 "effort_risk_pct": round(risk_pct, 1),
                 "model_version": effort_model.get("version_label"),
@@ -308,6 +320,9 @@ class StaffingService:
 
             return {
                 "predicted_effort_hours": round(predicted_hours, 1),
+                "effort_p10_hours": round(max(0.5, predicted_hours * 0.85), 1),
+                "effort_p50_hours": round(predicted_hours, 1),
+                "effort_p90_hours": round(min(planned * 5.0, predicted_hours * 1.25), 1),
                 "effort_ratio": round(ratio, 2),
                 "effort_risk_pct": round(risk_pct, 1),
                 "model_version": None,
@@ -575,6 +590,21 @@ class StaffingService:
                 p_score = 0.7
             else:
                 p_score = 0.4
+            # Учёт знакомства со стеком архитектурных модулей проекта (ProjectModule)
+            if p_score < 1.0:
+                module_techs = {
+                    str(t).strip().lower()
+                    for mod in ProjectModule.objects.filter(project=project)
+                    for t in (mod.tech_stack or [])
+                    if t
+                }
+                if module_techs:
+                    emp_skills_lower = {
+                        es.skill.name.strip().lower()
+                        for es in profile.skills.select_related('skill').all()
+                    }
+                    overlap_ratio = len(module_techs & emp_skills_lower) / len(module_techs)
+                    p_score = min(1.0, p_score + 0.15 * overlap_ratio)
             if not profile.domain:
                 data_gaps.append("Домен в профиле не указан")
 
@@ -628,12 +658,41 @@ class StaffingService:
         if task_due < ref_date:
             task_due = ref_date + datetime.timedelta(days=7)
 
-        period_entries = list(
-            profile.active_entries().filter(start_date__lte=task_due, end_date__gte=ref_date)
-        )
-        workload_known = bool(period_entries)
-        if project:
-            period_entries = [e for e in period_entries if e.project_id != project.id]
+        if as_of is not None:
+            hist_rows = list(
+                WorkloadEntryHistory.objects.filter(
+                    employee=profile,
+                    recorded_at__lte=as_of,
+                    start_date__lte=task_due,
+                    end_date__gte=ref_date,
+                ).select_related('workload_entry').order_by('workload_entry_id', '-recorded_at')
+            )
+            seen_entries = {}
+            for h in hist_rows:
+                if h.workload_entry_id not in seen_entries:
+                    seen_entries[h.workload_entry_id] = h
+            if seen_entries:
+                period_entries = list(seen_entries.values())
+                workload_known = True
+                if project:
+                    period_entries = [
+                        e for e in period_entries
+                        if getattr(e.workload_entry, 'project_id', None) != project.id
+                    ]
+            else:
+                period_entries = list(
+                    profile.active_entries().filter(start_date__lte=task_due, end_date__gte=ref_date)
+                )
+                workload_known = bool(period_entries)
+                if project:
+                    period_entries = [e for e in period_entries if e.project_id != project.id]
+        else:
+            period_entries = list(
+                profile.active_entries().filter(start_date__lte=task_due, end_date__gte=ref_date)
+            )
+            workload_known = bool(period_entries)
+            if project:
+                period_entries = [e for e in period_entries if e.project_id != project.id]
         unavail = list(
             EmployeeUnavailability.objects.filter(
                 employee=profile, start_date__lte=task_due, end_date__gte=ref_date
@@ -660,6 +719,18 @@ class StaffingService:
             completed_tasks = completed_tasks.filter(completed_at__lt=as_of)
         if exclude_task_id is not None:
             completed_tasks = completed_tasks.exclude(id=exclude_task_id)
+        # Исключаем просрочки, вызванные внешними блокировками или изменением объёма
+        excused_task_ids = set(
+            EmployeeTaskContribution.objects.filter(
+                employee=profile,
+            ).filter(
+                models.Q(external_blocker=True) | models.Q(scope_changed=True)
+            ).values_list('task_id', flat=True)
+        )
+        if excused_task_ids:
+            completed_tasks = completed_tasks.exclude(
+                id__in=excused_task_ids, completed_at__gt=models.F('due_date')
+            )
         total_comp = completed_tasks.count()
         if total_comp > 0:
             on_time = completed_tasks.filter(completed_at__lte=models.F('due_date')).count()

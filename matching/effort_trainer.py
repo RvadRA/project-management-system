@@ -140,6 +140,12 @@ class StaffingEffortTrainer:
 
         intercept = float(model.intercept_)
         raw_coeffs = {code: float(model.coef_[i]) for i, code in enumerate(cls.EFFORT_CRITERIA_CODES)}
+        train_residuals = y_train - model.predict(X_train)
+        quantile_residuals = {
+            "q10": float(np.quantile(train_residuals, 0.10)),
+            "q50": float(np.quantile(train_residuals, 0.50)),
+            "q90": float(np.quantile(train_residuals, 0.90)),
+        }
 
         finished_at = timezone.now()
         with connection.cursor() as cursor:
@@ -184,7 +190,8 @@ class StaffingEffortTrainer:
                     "alpha": 1.0,
                     "coefficients": raw_coeffs,
                     "intercept": intercept,
-                    "baseline_mae": baseline_mae
+                    "baseline_mae": baseline_mae,
+                    "quantile_residuals": quantile_residuals,
                 }),
                 actor,
                 f"Модель прогноза трудозатрат на базе {sample_size} завершенных задач. Gate: {'Passed' if gate_passed else 'Blocked'}"

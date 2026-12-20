@@ -194,6 +194,51 @@ class StaffingMLTrainer:
         return round(best_thr, 2)
 
     @classmethod
+    def _compute_ips_weights(cls, meta_rows: List[Dict[str, Any]]) -> np.ndarray:
+        """
+        Вычисляет веса обратной вероятности назначения (Inverse Propensity Scoring)
+        по журналу решений руководителя (`ai_staffing.assignment_decisions`) для
+        снижения смещения исторических назначений.
+        """
+        n = len(meta_rows)
+        if n == 0:
+            return np.ones(0, dtype=np.float64)
+        assignment_ids = [m["assignment_id"] for m in meta_rows if m.get("assignment_id")]
+        propensities: Dict[str, float] = {}
+        if assignment_ids:
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT ta.assignment_id::text, ad.recommendation_accepted, tc.rank_position
+                        FROM ai_staffing.task_assignments ta
+                        LEFT JOIN ai_staffing.assignment_decisions ad
+                          ON ad.task_id = ta.task_id AND ad.final_employee_id = ta.employee_id
+                        LEFT JOIN ai_staffing.task_candidates tc
+                          ON tc.candidate_id = ad.selected_candidate_id
+                        WHERE ta.assignment_id::text = ANY(%s);
+                        """,
+                        [assignment_ids],
+                    )
+                    for aid, accepted, rank_pos in cursor.fetchall():
+                        if accepted is True and rank_pos is not None:
+                            p = max(0.25, 0.85 / (1.0 + 0.35 * max(0, int(rank_pos) - 1)))
+                        elif accepted is False:
+                            p = 0.40
+                        else:
+                            p = 0.70
+                        propensities[str(aid)] = p
+            except Exception:
+                pass
+        raw = np.array(
+            [1.0 / propensities.get(str(m.get("assignment_id")), 0.70) for m in meta_rows],
+            dtype=np.float64,
+        )
+        clipped = np.clip(raw, 0.5, 2.5)
+        mean_w = float(np.mean(clipped)) or 1.0
+        return clipped / mean_w
+
+    @classmethod
     def train_new_version(
         cls,
         version_label: Optional[str] = None,
@@ -203,6 +248,7 @@ class StaffingMLTrainer:
         feature_schema_version: Optional[str] = None,
         calibrate: bool = True,
         algorithm: str = "logistic_regression",
+        use_ips_weights: bool = True,
     ) -> Dict[str, Any]:
         """
         Запускает цикл обучения новой модели:
@@ -255,6 +301,8 @@ class StaffingMLTrainer:
         )
         X_train, X_test = X[train_idx], X[test_idx]
         y_train, y_test = y[train_idx], y[test_idx]
+        train_meta = [meta_rows[i] for i in train_idx] if meta_rows and len(meta_rows) == len(y) else []
+        train_weights = cls._compute_ips_weights(train_meta) if (use_ips_weights and train_meta) else None
 
         def _make_base_estimator():
             if algorithm == "catboost":
@@ -288,7 +336,10 @@ class StaffingMLTrainer:
             )
 
         base_clf, effective_algo = _make_base_estimator()
-        base_clf.fit(X_train, y_train)
+        if train_weights is not None:
+            base_clf.fit(X_train, y_train, sample_weight=train_weights)
+        else:
+            base_clf.fit(X_train, y_train)
 
         # Кросс-валидация на обучающей выборке для более устойчивой оценки качества
         cv_auc_mean = None
@@ -306,7 +357,10 @@ class StaffingMLTrainer:
         if calibrate and min_train_class >= 3:
             cal_est, _ = _make_base_estimator()
             eval_clf = CalibratedClassifierCV(cal_est, method='sigmoid', cv=3)
-            eval_clf.fit(X_train, y_train)
+            if train_weights is not None:
+                eval_clf.fit(X_train, y_train, sample_weight=train_weights)
+            else:
+                eval_clf.fit(X_train, y_train)
             calibrated_used = True
 
         # Подбор оптимального порога threshold строго на OOF внутри train

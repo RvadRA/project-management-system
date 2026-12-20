@@ -8,7 +8,7 @@ from typing import Dict, Iterable, List, Optional, Sequence
 
 from .catalog import SKILL_NAMES
 
-TARGET_METHODS_WITH_EXPLANATION = ("rule", "embedding", "hybrid", "direct_llm", "ml_logreg", "gbdt_balanced")
+TARGET_METHODS_WITH_EXPLANATION = ("rule", "embedding", "hybrid", "direct_llm", "ml_logreg", "gbdt_balanced", "ltr_catboost")
 
 
 def rank_of(target_id: Optional[str], ranking: Sequence[str]) -> Optional[int]:
