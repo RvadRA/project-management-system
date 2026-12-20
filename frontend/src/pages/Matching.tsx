@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
-import { AlertTriangle, ChevronDown, ChevronUp, TrendingUp, X, Zap } from 'lucide-react';
+import { AlertTriangle, BookOpen, ChevronDown, ChevronUp, Cpu, TrendingUp, X, Zap } from 'lucide-react';
 import api from '../api/client';
 import { useAppContext } from '../context/AppContext';
 import { complexityLabel, skillCategoryLabel, taskTypeLabel } from '../utils/localization';
@@ -106,9 +106,43 @@ export default function Matching() {
     competence_filter_applied?: boolean;
     excluded_candidates?: ExcludedCandidate[];
     related_docs?: Array<{ id?: number | null; title: string; project_id?: number | null; snippet?: string }>;
+    skills_extraction_status?: 'llm' | 'catalog_fallback' | 'none_extracted' | 'explicit';
+    extracted_skills?: string[];
+    skills_warning?: string;
   } | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<number | ''>('');
+  const [pageTab, setPageTab] = useState<'matching' | 'models'>('matching');
+  const [showKnowledgeDocs, setShowKnowledgeDocs] = useState(false);
+  const [loadingStep, setLoadingStep] = useState(0);
+  const [activeModelSummary, setActiveModelSummary] = useState<{ version_label: string; model_type: string } | null>(null);
   const { allTasks, processes, loading: dataLoading } = useAppContext();
+
+  useEffect(() => {
+    api.get('/matching/staffing-models/')
+      .then(res => {
+        const am = res.data?.active_model;
+        if (am?.version_label) {
+          setActiveModelSummary({ version_label: am.version_label, model_type: am.model_type });
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!loading) {
+      setLoadingStep(0);
+      return;
+    }
+    setLoadingStep(1);
+    const t1 = window.setTimeout(() => setLoadingStep(2), 450);
+    const t2 = window.setTimeout(() => setLoadingStep(3), 1000);
+    const t3 = window.setTimeout(() => setLoadingStep(4), 1600);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+      window.clearTimeout(t3);
+    };
+  }, [loading]);
   const targetProject = projects.find(p => p.id === selectedProjectId) || null;
 
   const selectedTask = allTasks.find(task => task.id === Number(selectedTaskId)) ?? null;
@@ -273,6 +307,9 @@ export default function Matching() {
             competence_filter_applied: data.competence_filter_applied,
             excluded_candidates: data.excluded_candidates || [],
             related_docs: data.related_docs || [],
+            skills_extraction_status: data.skills_extraction_status,
+            extracted_skills: data.extracted_skills || [],
+            skills_warning: data.skills_warning,
           });
           setExcludedCandidates(data.excluded_candidates || []);
           setRan(true);
@@ -482,25 +519,83 @@ export default function Matching() {
   const visibleResults = showAllCandidates ? results : results.slice(0, 3);
 
   return (
-    <div className="p-8 space-y-6 flex flex-col h-full overflow-y-auto">
-      <div>
-        <h1 className="text-2xl font-bold text-slate-100 flex items-center gap-2">
-          <Zap size={22} className="text-violet-400" /> Подбор команды
-        </h1>
-        <p className="text-sm text-slate-400 mt-1">Интеллектуальный подбор исполнителей с адаптивным самообучением моделей</p>
+    <div className="p-6 lg:p-8 space-y-5 flex flex-col h-full overflow-y-auto">
+      {/* Блок A: Компактный заголовок, состояние системы и переход в «Управление моделями» */}
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-100 flex items-center gap-2">
+            <Zap size={22} className="text-violet-400" /> Подбор команды
+          </h1>
+          <div className="flex flex-wrap items-center gap-2 mt-1.5 text-xs text-slate-400">
+            <span>
+              Режим: <strong className="text-slate-200">
+                {matchingMode === 'general'
+                  ? 'Общий подбор'
+                  : taskEngine === 'staffing' ? 'AI Staffing (K–D)' : 'Эвристический подбор (w₁–w₅)'}
+              </strong>
+            </span>
+            {(staffingMeta || activeModelSummary) && (
+              <>
+                <span className="text-slate-600">·</span>
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-0.5 text-[11px] font-medium text-indigo-200">
+                  <Cpu size={12} className="text-indigo-400" />
+                  {staffingMeta?.model_version || activeModelSummary?.version_label}
+                  {' · '}
+                  {(staffingMeta?.model_status === 'active_ml' || activeModelSummary?.model_type === 'statistical')
+                    ? 'ML-модель'
+                    : 'Экспертная модель'}
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 bg-slate-900 p-1 rounded-xl border border-slate-800">
+          <button
+            type="button"
+            onClick={() => setPageTab('matching')}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-lg transition-all ${
+              pageTab === 'matching'
+                ? 'bg-violet-600 text-white shadow-sm'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            Подбор исполнителей
+          </button>
+          <button
+            type="button"
+            onClick={() => setPageTab('models')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg transition-all ${
+              pageTab === 'models'
+                ? 'bg-indigo-600 text-white shadow-sm'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Cpu size={13} /> Управление моделями
+          </button>
+        </div>
       </div>
 
-      <ModelRegistryBanner
-        onModelChanged={() => {
-          if (matchingMode === 'task' && selectedTaskId) {
-            void handleTaskRun();
-          } else if (matchingMode === 'general' && ran) {
-            void handleRun();
-          }
-        }}
-      />
-
-      <div className="grid grid-cols-3 gap-6 flex-1 items-start">
+      {pageTab === 'models' ? (
+        <ModelRegistryBanner
+          onModelChanged={() => {
+            api.get('/matching/staffing-models/')
+              .then(res => {
+                const am = res.data?.active_model;
+                if (am?.version_label) {
+                  setActiveModelSummary({ version_label: am.version_label, model_type: am.model_type });
+                }
+              })
+              .catch(() => {});
+            if (matchingMode === 'task' && selectedTaskId) {
+              void handleTaskRun();
+            } else if (matchingMode === 'general' && ran) {
+              void handleRun();
+            }
+          }}
+        />
+      ) : (
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 flex-1 items-start">
         <div className="col-span-1 space-y-4 sticky top-0">
           <div className="flex bg-slate-900 p-1 rounded-lg border border-slate-800">
             <button 
@@ -578,6 +673,24 @@ export default function Matching() {
                   </div>
                 </div>
 
+                {selectedTask && (
+                  <div className="rounded-lg border border-slate-800 bg-slate-800/40 p-3 text-[11px] space-y-1">
+                    <div className="flex items-center justify-between gap-2 text-slate-300 font-medium">
+                      <span className="truncate">{selectedTaskProject?.name || 'Проект не указан'}</span>
+                      <span className="text-[10px] rounded bg-slate-700/70 px-1.5 py-0.5 text-slate-300">
+                        {selectedTask.priority || 'MEDIUM'}
+                      </span>
+                    </div>
+                    {selectedTask.description && (
+                      <p className="text-slate-400 line-clamp-2">{selectedTask.description}</p>
+                    )}
+                    <div className="text-slate-500 flex flex-wrap gap-x-3 gap-y-0.5">
+                      <span>Дедлайн: {taskMatchContext?.dueDate ? formatDateKey(taskMatchContext.dueDate) : 'не задан'}</span>
+                      {selectedTask.estimated_hours ? <span>План: {selectedTask.estimated_hours} ч</span> : null}
+                    </div>
+                  </div>
+                )}
+
                 <p className="text-[10px] text-slate-500 leading-relaxed">
                   Обязательные навыки определяются по тексту задачи, домен и период — из задачи и проекта.
                 </p>
@@ -586,7 +699,17 @@ export default function Matching() {
               <>
                 <div>
                   <label className="text-xs text-slate-400 block mb-1.5">Целевой проект (бюджет, домен, команда)</label>
-                  <select value={selectedProjectId} onChange={e => setSelectedProjectId(e.target.value ? Number(e.target.value) : '')}
+                  <select
+                    value={selectedProjectId}
+                    onChange={e => {
+                      const nextId = e.target.value ? Number(e.target.value) : '';
+                      setSelectedProjectId(nextId);
+                      const proj = projects.find(p => p.id === nextId);
+                      if (proj) {
+                        if (proj.start_date) setDateFrom(String(proj.start_date).slice(0, 10));
+                        if (proj.end_date) setDateTo(String(proj.end_date).slice(0, 10));
+                      }
+                    }}
                     className="w-full bg-slate-800 border border-slate-700 text-slate-200 text-sm rounded-lg px-3 py-2.5 focus:outline-none focus:border-violet-500 transition-colors">
                     <option value="">— Не выбран —</option>
                     {projects.filter(p => p.status === 'ACTIVE' || p.status === 'AT_RISK').map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
@@ -715,8 +838,23 @@ export default function Matching() {
 
             <button onClick={matchingMode === 'general' ? handleRun : () => handleTaskRun()} disabled={loading || (matchingMode === 'task' && !selectedTaskId)}
               className="w-full bg-violet-600 hover:bg-violet-500 disabled:opacity-60 text-white text-sm font-medium py-2.5 rounded-lg transition-colors flex items-center justify-center gap-2">
-              {loading ? <><span className="animate-spin">⟳</span> Анализируем...</> : <><TrendingUp size={15} /> Запустить подбор</>}
+              {loading ? <><span className="animate-spin">⟳</span> Подбор...</> : <><TrendingUp size={15} /> Найти подходящих исполнителей</>}
             </button>
+            {loading && (
+              <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-[11px] text-slate-400 space-y-1">
+                {[
+                  { id: 1, label: 'Анализ требований задачи' },
+                  { id: 2, label: 'Проверка обязательных фильтров' },
+                  { id: 3, label: 'Расчёт критериев K–D и прогнозов' },
+                  { id: 4, label: 'Формирование рейтинга кандидатов' },
+                ].map(st => (
+                  <div key={st.id} className={`flex items-center gap-2 ${loadingStep >= st.id ? 'text-violet-300' : 'text-slate-600'}`}>
+                    <span className="w-1.5 h-1.5 rounded-full bg-current" />
+                    <span>{st.label}</span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
@@ -775,10 +913,13 @@ export default function Matching() {
                     {' · '}{taskPeriodSourceLabel(taskMatchContext.periodSource, taskMatchContext.deadlineStatus)}
                   </p>
                   <p className="mt-0.5">
-                    Дедлайн задачи: {taskMatchContext.dueDate ? formatDateKey(taskMatchContext.dueDate) : 'не задан'}
-                    {taskMatchContext.deadlineStatus === 'overdue' && ' · просрочен, период рассчитан по нормативному сроку'}
-                    {taskMatchContext.deadlineStatus === 'today' && ' · истекает сегодня, период рассчитан по нормативному сроку'}
-                    {taskMatchContext.deadlineStatus === 'missing' && ' · период рассчитан по нормативному сроку'}
+                    Дедлайн: {taskMatchContext.dueDate ? formatDateKey(taskMatchContext.dueDate) : 'не задан'}
+                    {taskMatchContext.deadlineStatus === 'overdue' && ' · просрочен, период по нормативу'}
+                    {taskMatchContext.deadlineStatus === 'today' && ' · истекает сегодня, период по нормативу'}
+                    {taskMatchContext.deadlineStatus === 'missing' && ' · период по нормативу'}
+                    {taskMatchContext.assignedToName && (
+                      <> · <span className="text-slate-300">Текущий исполнитель: {taskMatchContext.assignedToName}</span></>
+                    )}
                   </p>
                 </div>
               )}
@@ -789,11 +930,6 @@ export default function Matching() {
                     <b>Навыки не извлечены из задачи.</b> Фильтр компетенций не применялся, w₁ исключён,
                     а остальные веса пересчитаны. Проверьте требования к задаче перед назначением.
                   </span>
-                </div>
-              )}
-              {matchingMode === 'task' && taskMatchContext?.assignedToName && (
-                <div className="rounded-lg border border-slate-800 bg-slate-900 px-4 py-2.5 text-xs text-slate-400">
-                  Текущий исполнитель задачи: <span className="font-semibold text-slate-200">{taskMatchContext.assignedToName}</span>
                 </div>
               )}
               {matchingMode === 'task' && taskEngine === 'weighted' && aiRequirements && (
@@ -859,22 +995,50 @@ export default function Matching() {
                       <span className="text-amber-300"> · фильтр навыков не применялся</span>
                     )}
                   </div>
+                  {staffingMeta.extracted_skills && staffingMeta.extracted_skills.length > 0 && (
+                    <div className="rounded-lg border border-slate-800 bg-slate-900/70 px-4 py-2 text-xs text-slate-300 flex flex-wrap items-center gap-2">
+                      <span className="font-medium text-slate-400">
+                        {staffingMeta.skills_extraction_status === 'llm'
+                          ? 'Извлечённые навыки (LLM):'
+                          : staffingMeta.skills_extraction_status === 'catalog_fallback'
+                            ? 'Навыки из каталога (резервный поиск):'
+                            : 'Требуемые навыки:'}
+                      </span>
+                      {staffingMeta.extracted_skills.map(sk => (
+                        <span key={sk} className="rounded bg-indigo-500/15 border border-indigo-500/30 px-2 py-0.5 text-[11px] text-indigo-200">
+                          {sk}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {staffingMeta.skills_warning && (
+                    <div className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 px-4 py-2.5 text-xs text-amber-200">
+                      <AlertTriangle size={14} className="flex-shrink-0 mt-0.5 text-amber-400" />
+                      <span>{staffingMeta.skills_warning}</span>
+                    </div>
+                  )}
                   {staffingMeta.related_docs && staffingMeta.related_docs.length > 0 && (
                     <div className="rounded-lg border border-cyan-500/20 bg-cyan-500/5 px-4 py-2.5 text-xs text-slate-300">
-                      <div className="font-semibold text-cyan-300 mb-1">
-                        Связанные документы базы знаний (RAG, {staffingMeta.related_docs.length}):
-                      </div>
-                      <div className="flex flex-wrap gap-2">
-                        {staffingMeta.related_docs.map((doc, idx) => (
-                          <span
-                            key={doc.id ?? idx}
-                            title={doc.snippet || doc.title}
-                            className="inline-flex items-center rounded border border-cyan-500/30 bg-slate-900/60 px-2 py-0.5 text-[11px] text-cyan-100"
-                          >
-                            {doc.title}
-                          </span>
-                        ))}
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowKnowledgeDocs(prev => !prev)}
+                        className="w-full flex items-center justify-between gap-2 text-left"
+                      >
+                        <span className="inline-flex items-center gap-1.5 font-semibold text-cyan-300">
+                          <BookOpen size={14} /> Источники знаний (RAG, {staffingMeta.related_docs.length})
+                        </span>
+                        {showKnowledgeDocs ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                      </button>
+                      {showKnowledgeDocs && (
+                        <div className="mt-2 space-y-1.5">
+                          {staffingMeta.related_docs.map((doc, idx) => (
+                            <div key={doc.id ?? idx} className="rounded border border-cyan-500/20 bg-slate-900/60 px-2.5 py-1.5 text-[11px]">
+                              <div className="font-medium text-cyan-100">{doc.title}</div>
+                              {doc.snippet && <div className="text-slate-400 mt-0.5 line-clamp-2">{doc.snippet}</div>}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
                   {excludedCandidates.length > 0 && (
@@ -925,6 +1089,7 @@ export default function Matching() {
                       <StaffingCandidateCard
                         key={c.employee_id}
                         candidate={c}
+                        modelStatus={staffingMeta?.model_status}
                         isAssigned={Boolean(matchedEmp && taskMatchContext?.assignedToId === matchedEmp.user.id)}
                         onAssign={() => {
                           const emp = matchedEmp;
@@ -1321,6 +1486,7 @@ export default function Matching() {
           )}
         </div>
       </div>
+      )}
 
       <AssignmentConfirmDialog
         request={pendingAssignment}

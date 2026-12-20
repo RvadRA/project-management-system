@@ -538,17 +538,43 @@ class MatchingViewSet(viewsets.ViewSet):
             return Response({'error': 'Задача не найдена.'}, status=status.HTTP_404_NOT_FOUND)
 
         required_skills = request.data.get('required_skills')
+        skills_extraction_status = 'explicit' if required_skills is not None else 'none_extracted'
+        task_analysis_meta = {}
         if required_skills is None:
-            wbs = task.linked_wbs_task
-            found = skills_from_text(
-                task.name, task.description, task.workflow.name if task.workflow_id else None,
-                wbs.name if wbs else None, wbs.description if wbs else None,
-            )
-            if found:
-                required_skills = [
-                    {'skill_id': s.id, 'name': s.name, 'min_level': 2, 'preferred_level': 3}
-                    for s in found
-                ]
+            from .ai import OllamaUnavailable, analyse_task
+            from .models import Skill
+            try:
+                analysis = analyse_task(task)
+                extracted_names = analysis.get('skills') or []
+                if extracted_names:
+                    by_lower = {s.name.lower(): s for s in Skill.objects.filter(name__in=extracted_names)}
+                    matched = [by_lower[n.lower()] for n in extracted_names if n.lower() in by_lower]
+                    if matched:
+                        required_skills = [
+                            {'skill_id': s.id, 'name': s.name, 'min_level': 2, 'preferred_level': 3}
+                            for s in matched
+                        ]
+                        skills_extraction_status = 'llm'
+                task_analysis_meta = {
+                    'skill_sources': analysis.get('skill_sources', {}),
+                    'model_name': analysis.get('model_name'),
+                    'prompt_version': analysis.get('prompt_version'),
+                }
+            except OllamaUnavailable:
+                pass
+
+            if not required_skills:
+                wbs = task.linked_wbs_task
+                found = skills_from_text(
+                    task.name, task.description, task.workflow.name if task.workflow_id else None,
+                    wbs.name if wbs else None, wbs.description if wbs else None,
+                )
+                if found:
+                    required_skills = [
+                        {'skill_id': s.id, 'name': s.name, 'min_level': 2, 'preferred_level': 3}
+                        for s in found
+                    ]
+                    skills_extraction_status = 'catalog_fallback'
         apply_filters = request.data.get('apply_filters', True)
         if isinstance(apply_filters, str):
             apply_filters = apply_filters.lower() not in ('false', '0', 'no')
@@ -558,9 +584,16 @@ class MatchingViewSet(viewsets.ViewSet):
                 required_skills=required_skills,
                 apply_filters=bool(apply_filters),
                 user=request.user,
+                task_analysis_meta=task_analysis_meta,
             )
         except StaffingSchemaUnavailable as exc:
             return Response({'error': str(exc), 'code': 'schema_unavailable'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        result['skills_extraction_status'] = skills_extraction_status
+        result['extracted_skills'] = [s['name'] for s in (required_skills or [])]
+        if skills_extraction_status == 'none_extracted':
+            result['skills_warning'] = 'Навыки не извлечены из задачи — фильтр компетенций не применялся.'
+        elif skills_extraction_status == 'catalog_fallback':
+            result['skills_warning'] = 'LLM недоступна: навыки определены по каталогу в тексте задачи.'
         return Response(result)
 
     @action(detail=False, methods=['post'], url_path='staffing-assign')
@@ -621,8 +654,19 @@ class MatchingViewSet(viewsets.ViewSet):
         if not self._can_manage_task(request.user, task):
             return Response({'error': 'Задача не найдена.'}, status=status.HTTP_404_NOT_FOUND)
 
+        if 'accepted' not in request.data or 'quality_score' not in request.data:
+            return Response(
+                {'error': 'Поля accepted и quality_score обязательны для фиксации объективного исхода.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         try:
-            quality_score = float(request.data.get('quality_score', 85.0))
+            raw_accepted = request.data.get('accepted')
+            if isinstance(raw_accepted, str):
+                accepted = raw_accepted.lower() in ('true', '1', 'yes')
+            else:
+                accepted = bool(raw_accepted)
+            quality_score = float(request.data.get('quality_score'))
             critical_defects = int(request.data.get('critical_defects', 0))
             total_defects = int(request.data.get('total_defects', 0))
             rework_count = int(request.data.get('rework_count', 0))
@@ -635,7 +679,7 @@ class MatchingViewSet(viewsets.ViewSet):
             outcome_id = StaffingService.record_task_outcome(
                 task=task,
                 assignment_id=request.data.get('assignment_id'),
-                accepted=bool(request.data.get('accepted', True)),
+                accepted=accepted,
                 quality_score=quality_score,
                 critical_defects=critical_defects,
                 total_defects=total_defects,

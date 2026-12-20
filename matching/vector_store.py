@@ -10,7 +10,7 @@ import logging
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from django.conf import settings
-from django.db import connection
+from django.db import connection, transaction
 
 logger = logging.getLogger(__name__)
 
@@ -44,31 +44,32 @@ def ensure_vector_table() -> bool:
         return False
     try:
         use_pgvector = is_pgvector_available()
-        with connection.cursor() as cursor:
-            cursor.execute("CREATE SCHEMA IF NOT EXISTS ai_staffing;")
-            if use_pgvector:
-                cursor.execute("CREATE EXTENSION IF NOT EXISTS vector;")
-                col_type = "vector(1024)"
-            else:
-                col_type = "double precision[]"
-            cursor.execute(f"""
-                CREATE TABLE IF NOT EXISTS ai_staffing.document_embeddings (
-                    entity_type VARCHAR(64) NOT NULL,
-                    entity_id VARCHAR(64) NOT NULL,
-                    model_name VARCHAR(128) NOT NULL,
-                    content_hash VARCHAR(64) NOT NULL,
-                    embedding {col_type} NOT NULL,
-                    dimensions INTEGER NOT NULL DEFAULT 1024,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (entity_type, entity_id, model_name)
-                );
-            """)
-            if use_pgvector:
-                cursor.execute("""
-                    CREATE INDEX IF NOT EXISTS idx_doc_embeddings_hnsw
-                    ON ai_staffing.document_embeddings
-                    USING hnsw (embedding vector_cosine_ops);
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute("CREATE SCHEMA IF NOT EXISTS ai_staffing;")
+                if use_pgvector:
+                    cursor.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+                    col_type = "vector(1024)"
+                else:
+                    col_type = "double precision[]"
+                cursor.execute(f"""
+                    CREATE TABLE IF NOT EXISTS ai_staffing.document_embeddings (
+                        entity_type VARCHAR(64) NOT NULL,
+                        entity_id VARCHAR(64) NOT NULL,
+                        model_name VARCHAR(128) NOT NULL,
+                        content_hash VARCHAR(64) NOT NULL,
+                        embedding {col_type} NOT NULL,
+                        dimensions INTEGER NOT NULL DEFAULT 1024,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (entity_type, entity_id, model_name)
+                    );
                 """)
+                if use_pgvector:
+                    cursor.execute("""
+                        CREATE INDEX IF NOT EXISTS idx_doc_embeddings_hnsw
+                        ON ai_staffing.document_embeddings
+                        USING hnsw (embedding vector_cosine_ops);
+                    """)
         _TABLE_READY = True
         return True
     except Exception as exc:
@@ -112,28 +113,29 @@ def get_or_create_embeddings(
 
     if table_ok:
         try:
-            with connection.cursor() as cursor:
-                by_type: Dict[str, List[str]] = {}
-                for etype, eid, _, _ in hashed_items:
-                    by_type.setdefault(etype, []).append(eid)
-                cached: Dict[Tuple[str, str], Tuple[str, List[float]]] = {}
-                for etype, eids in by_type.items():
-                    cursor.execute(
-                        """
-                        SELECT entity_id, content_hash, embedding
-                        FROM ai_staffing.document_embeddings
-                        WHERE entity_type = %s AND model_name = %s AND entity_id = ANY(%s);
-                        """,
-                        [etype, model, eids],
-                    )
-                    for row_eid, row_hash, row_vec in cursor.fetchall():
-                        parsed = _parse_pg_vector(row_vec)
-                        if parsed:
-                            cached[(etype, str(row_eid))] = (row_hash, parsed)
-                for etype, eid, _, chash in hashed_items:
-                    hit = cached.get((etype, eid))
-                    if hit and hit[0] == chash:
-                        result[eid] = hit[1]
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    by_type: Dict[str, List[str]] = {}
+                    for etype, eid, _, _ in hashed_items:
+                        by_type.setdefault(etype, []).append(eid)
+                    cached: Dict[Tuple[str, str], Tuple[str, List[float]]] = {}
+                    for etype, eids in by_type.items():
+                        cursor.execute(
+                            """
+                            SELECT entity_id, content_hash, embedding
+                            FROM ai_staffing.document_embeddings
+                            WHERE entity_type = %s AND model_name = %s AND entity_id = ANY(%s);
+                            """,
+                            [etype, model, eids],
+                        )
+                        for row_eid, row_hash, row_vec in cursor.fetchall():
+                            parsed = _parse_pg_vector(row_vec)
+                            if parsed:
+                                cached[(etype, str(row_eid))] = (row_hash, parsed)
+                    for etype, eid, _, chash in hashed_items:
+                        hit = cached.get((etype, eid))
+                        if hit and hit[0] == chash:
+                            result[eid] = hit[1]
         except Exception as exc:
             logger.debug("Ошибка чтения кэша vector_store: %s", exc)
 
@@ -152,22 +154,23 @@ def get_or_create_embeddings(
         result[eid] = vec_list
         if table_ok:
             try:
-                with connection.cursor() as cursor:
-                    vec_param = f"[{','.join(str(x) for x in vec_list)}]" if use_pgvector else vec_list
-                    cast_expr = "%s::vector" if use_pgvector else "%s::double precision[]"
-                    cursor.execute(
-                        f"""
-                        INSERT INTO ai_staffing.document_embeddings
-                            (entity_type, entity_id, model_name, content_hash, embedding, dimensions, updated_at)
-                        VALUES (%s, %s, %s, %s, {cast_expr}, %s, NOW())
-                        ON CONFLICT (entity_type, entity_id, model_name) DO UPDATE SET
-                            content_hash = EXCLUDED.content_hash,
-                            embedding = EXCLUDED.embedding,
-                            dimensions = EXCLUDED.dimensions,
-                            updated_at = NOW();
-                        """,
-                        [etype, eid, model, chash, vec_param, len(vec_list)],
-                    )
+                with transaction.atomic():
+                    with connection.cursor() as cursor:
+                        vec_param = f"[{','.join(str(x) for x in vec_list)}]" if use_pgvector else vec_list
+                        cast_expr = "%s::vector" if use_pgvector else "%s::double precision[]"
+                        cursor.execute(
+                            f"""
+                            INSERT INTO ai_staffing.document_embeddings
+                                (entity_type, entity_id, model_name, content_hash, embedding, dimensions, updated_at)
+                            VALUES (%s, %s, %s, %s, {cast_expr}, %s, NOW())
+                            ON CONFLICT (entity_type, entity_id, model_name) DO UPDATE SET
+                                content_hash = EXCLUDED.content_hash,
+                                embedding = EXCLUDED.embedding,
+                                dimensions = EXCLUDED.dimensions,
+                                updated_at = NOW();
+                            """,
+                            [etype, eid, model, chash, vec_param, len(vec_list)],
+                        )
             except Exception as exc:
                 logger.debug("Ошибка записи в vector_store (%s/%s): %s", etype, eid, exc)
 

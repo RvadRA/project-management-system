@@ -698,15 +698,16 @@ class TaskAnalysisAndRagTestCase(TestCase):
         fake_task = type('FakeTask', (), {
             'name': 'Backend API',
             'description': 'REST endpoints',
-            'process': type('Proc', (), {'project': type('Proj', (), {'owner': object()})()})(),
+            'workflow': type('WF', (), {'project': type('Proj', (), {'id': 1, 'owner': object()})()})(),
         })()
 
         with patch('assistant.services.search_materials', side_effect=RuntimeError('ollama down')):
             docs = StaffingService._fetch_related_docs(fake_task)
             self.assertEqual(docs, [])
 
-        fake_mat = type('Mat', (), {'id': 7, 'title': 'API Guide', 'project_id': 1})()
-        with patch('assistant.services.search_materials', return_value=[(fake_mat, 'Руководство по REST')]):
+        fake_mat = type('Mat', (), {'id': 7, 'title': 'API Guide', 'project_id': 1, 'file': None, 'text_instruction': 'REST'})()
+        other_proj_mat = type('Mat', (), {'id': 8, 'title': 'Other Secret', 'project_id': 999, 'file': None, 'text_instruction': 'Secret'})()
+        with patch('assistant.services.search_materials', return_value=[(other_proj_mat, 'Secret'), (fake_mat, 'Руководство по REST')]):
             docs = StaffingService._fetch_related_docs(fake_task)
             self.assertEqual(len(docs), 1)
             self.assertEqual(docs[0]['id'], 7)

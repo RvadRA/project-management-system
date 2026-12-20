@@ -621,8 +621,17 @@ class StaffingService:
             similar_qs = similar_qs.exclude(id=exclude_task_id)
         similar_done = similar_qs.count()
         t_is_prior = similar_done == 0
-        t_score = min(similar_done / 5.0, 1.0)
-        if t_score < 0.2:
+        if similar_done > 0:
+            on_time_sim = similar_qs.filter(
+                models.Q(due_date__isnull=True) | models.Q(completed_at__lte=models.F('due_date'))
+            ).count()
+            late_sim = similar_done - on_time_sim
+            weighted_sum = on_time_sim * 1.0 + late_sim * 0.65
+            # Байесовское сглаживание к prior=0.20 (m=2) + учёт объёма опыта до 5 задач
+            quality_avg = (weighted_sum + 0.20 * 2.0) / (similar_done + 2.0)
+            volume_factor = min(similar_done / 5.0, 1.0)
+            t_score = round(max(0.20, min(1.0, 0.20 + 0.80 * volume_factor * quality_avg)), 4)
+        else:
             t_score = 0.2
         if t_is_prior and as_of is not None:
             data_gaps.append("Нет аналогичных завершённых задач до as_of (T=0.20 prior)")
@@ -839,7 +848,8 @@ class StaffingService:
         При недоступности Ollama/БЗ возвращает пустой список без сбоя подбора.
         """
         try:
-            project = getattr(getattr(task, "process", None), "project", None)
+            workflow = getattr(task, "workflow", None)
+            project = getattr(workflow, "project", None) or getattr(getattr(task, "process", None), "project", None)
             effective_user = user or getattr(project, "owner", None) or getattr(task, "assignee", None)
             if effective_user is None:
                 return []
@@ -848,16 +858,26 @@ class StaffingService:
             if not query:
                 return []
             from assistant.services import search_materials
-            hits = search_materials(effective_user, query, limit=limit)
-            return [
-                {
+            hits = search_materials(effective_user, query, limit=limit * 3)
+            proj_id = getattr(project, "id", None)
+            filtered = []
+            for mat, body in (hits or []):
+                mat_proj = getattr(mat, "project_id", None)
+                # Строгий фильтр изоляции: либо документ этого же проекта, либо общий регламент (project_id=None)
+                if mat_proj is not None and mat_proj != proj_id:
+                    continue
+                # Исключаем файлы без текстового регламента/совпадения, если они не привязаны к текущему проекту
+                if mat_proj is None and getattr(mat, "file", None) and not (getattr(mat, "text_instruction", "") or "").strip():
+                    continue
+                filtered.append({
                     "id": getattr(mat, "id", None),
                     "title": getattr(mat, "title", ""),
-                    "project_id": getattr(mat, "project_id", None),
+                    "project_id": mat_proj,
                     "snippet": (body or "")[:240],
-                }
-                for mat, body in (hits or [])
-            ]
+                })
+                if len(filtered) >= limit:
+                    break
+            return filtered
         except Exception:
             return []
 

@@ -915,8 +915,25 @@ def _terms(text):
     return {w[:6] if len(w) > 6 else w for w in words if w not in STOP_WORDS}
 
 
+def _extract_docx_text(file_field, max_chars=12000):
+    """Извлекает текст из параграфов и таблиц .docx файла через python-docx."""
+    try:
+        from docx import Document
+        with file_field.open('rb') as handle:
+            doc = Document(handle)
+        chunks = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
+        for table in doc.tables:
+            for row in table.rows:
+                row_text = ' | '.join(cell.text.strip() for cell in row.cells if cell.text and cell.text.strip())
+                if row_text:
+                    chunks.append(row_text)
+        return '\n'.join(chunks)[:max_chars]
+    except Exception:
+        return ''
+
+
 def _material_text(material):
-    """Текст материала: поля карточки и содержимое небольших текстовых файлов."""
+    """Текст материала: поля карточки и содержимое текстовых/.docx файлов."""
     parts = [material.title, material.description, material.text_instruction, ' '.join(map(str, material.tags or []))]
     name = (material.file.name or '').lower() if material.file else ''
     if name.endswith(('.txt', '.md', '.csv')):
@@ -924,6 +941,14 @@ def _material_text(material):
             if material.file.size <= 200 * 1024:
                 with material.file.open('rb') as handle:
                     parts.append(handle.read().decode('utf-8', errors='ignore'))
+        except (OSError, ValueError):
+            pass
+    elif name.endswith('.docx'):
+        try:
+            if material.file.size <= 2 * 1024 * 1024:
+                extracted = _extract_docx_text(material.file)
+                if extracted:
+                    parts.append(extracted)
         except (OSError, ValueError):
             pass
     return '\n'.join(p for p in parts if p)

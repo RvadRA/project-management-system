@@ -752,16 +752,11 @@ class CatBoostLTRMethod(MLRankerMethod):
                 meta={"algorithm": "catboost_yetirank", "samples": 0},
             )
 
-        # Строим ranking-группы строго по каждой исторической задаче (group_id = record.task_id),
-        # сопоставляя фактического исполнителя с другими подходящими кандидатами на момент record.completed_at.
-        emp_skill_sets = {
-            emp.id: {s.name.lower() for s in emp.skills}
-            for emp in employees
-        }
+        # Строим ranking-группы ТОЛЬКО по задачам, где есть >= 2 наблюдаемых исходов
+        # (не присваиваем неназначенным сотрудникам фиктивную метку 0.0).
+        from collections import defaultdict
+        by_task = defaultdict(list)
         sorted_employees = sorted(employees, key=lambda e: e.id)
-
-        X_train, y_train, g_train = [], [], []
-        seen_tasks = set()
         for employee in sorted_employees:
             history = sorted(
                 history_at(employee, task.assigned_at, excluded),
@@ -769,40 +764,26 @@ class CatBoostLTRMethod(MLRankerMethod):
             )
             for idx, record in enumerate(history):
                 rec_task_id = getattr(record, "id", None) or f"{employee.id}:{idx}:{record.completed_at}"
-                if rec_task_id in seen_tasks:
-                    continue
-                seen_tasks.add(rec_task_id)
-                req_lower = {s.lower() for s in (record.skills or [])}
-                peers = [
-                    other for other in sorted_employees
-                    if other.id != employee.id and req_lower.issubset(emp_skill_sets[other.id])
-                ][:3]
-                if not peers:
-                    continue
-
                 earlier_emp = history[:idx]
                 rel_emp = 2.0 if (record.on_time and getattr(record, "quality", 1.0) >= 0.75) else (1.0 if record.on_time else 0.5)
-                X_train.append(self._feature_vector(
+                vec = self._feature_vector(
                     employee=employee,
                     req_skill_names=record.skills,
                     domain=record.domain,
                     prior_history=earlier_emp,
                     availability_score=0.5,
-                ))
-                y_train.append(rel_emp)
-                g_train.append(rec_task_id)
+                )
+                by_task[rec_task_id].append((vec, rel_emp))
 
-                for other in peers:
-                    other_prior = history_at(other, record.completed_at, excluded)
-                    X_train.append(self._feature_vector(
-                        employee=other,
-                        req_skill_names=record.skills,
-                        domain=record.domain,
-                        prior_history=other_prior,
-                        availability_score=0.5,
-                    ))
-                    y_train.append(0.0)
-                    g_train.append(rec_task_id)
+        X_train, y_train, g_train = [], [], []
+        for rec_task_id in sorted(by_task.keys()):
+            items = by_task[rec_task_id]
+            if len(items) < 2:
+                continue
+            for vec, rel in items:
+                X_train.append(vec)
+                y_train.append(rel)
+                g_train.append(rec_task_id)
 
         has_catboost = importlib.util.find_spec("catboost") is not None
         if not has_catboost or len(y_train) < self.MIN_SAMPLES or len(set(y_train)) < 2:
