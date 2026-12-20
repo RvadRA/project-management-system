@@ -173,9 +173,11 @@ export default function Team() {
   const [formSkills, setFormSkills] = useState<{ skill_id: number; level: number; name: string }[]>([]);
 
   const filtered = employees.filter(e =>
-    e.full_name.toLowerCase().includes(search.toLowerCase()) ||
-    e.position.toLowerCase().includes(search.toLowerCase()) ||
-    (e.domain && e.domain.toLowerCase().includes(search.toLowerCase()))
+    e.user?.role !== 'ADMIN' && (
+      e.full_name.toLowerCase().includes(search.toLowerCase()) ||
+      e.position.toLowerCase().includes(search.toLowerCase()) ||
+      (e.domain && e.domain.toLowerCase().includes(search.toLowerCase()))
+    )
   );
 
   const addSkillToForm = () => {

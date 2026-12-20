@@ -890,7 +890,7 @@ function ProjectDetailPanel({
   };
 
   const existingUserIds = new Set(project.members?.map(m => m.user.id) || []);
-  const availableUsers = users.filter(u => !existingUserIds.has(u.id));
+  const availableUsers = users.filter(u => !existingUserIds.has(u.id) && u.role !== 'ADMIN');
   const selectedEmployee = employees.find(employee => employee.user.id === Number(selectedUserId)) ?? null;
   const selectedLoadKnown = Boolean(selectedEmployee && selectedEmployee.workload_entries.length > 0);
   const selectedLoadHigh = selectedLoadKnown && (selectedEmployee?.current_workload_percentage ?? 0) > 90;
@@ -1309,7 +1309,7 @@ function ProjectDetailPanel({
                           const loadKnown = Boolean(emp && emp.workload_entries.length > 0);
                           return (
                             <option key={u.id} value={u.id} className={loadKnown && empLoad > 90 ? 'text-amber-400' : ''}>
-                              {u.full_name} ({loadKnown ? `${empLoad}%` : 'загрузка н/д'})
+                              {u.full_name} ({empLoad}%)
                             </option>
                           );
                         })}

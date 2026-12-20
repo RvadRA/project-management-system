@@ -4,6 +4,7 @@ import {
   Plus, Zap, AlertTriangle, Shield, Calendar, Edit2, Trash2, X, Settings as SettingsIcon
 } from 'lucide-react';
 import { useAppContext } from '../context/AppContext';
+import { useAuth } from '../context/AuthContext';
 import { toast } from 'react-hot-toast';
 import { niceConfirm } from '../utils/confirm';
 import { ALL_ROLES, ROLE_LABELS } from '../utils/roles';
@@ -12,6 +13,7 @@ import { complexityLabel, riskProbabilityLabel, skillCategoryLabel } from '../ut
 type TabType = 'skills' | 'risks' | 'roles' | 'domains' | 'calendars' | 'blocks' | 'audit' | 'users' | 'system';
 
 export default function Settings() {
+  const { user: currentUser } = useAuth();
   const { 
     skills, risks, globalRoles, domains, calendars, planningBlocks, globalAuditLogs, projects, users,
     globalSettings, updateGlobalSetting,
@@ -300,7 +302,11 @@ export default function Settings() {
                   </div>
                   <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
                     <button onClick={() => openEdit(user)} className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors"><Edit2 size={14}/></button>
-                    <button onClick={() => handleDelete(user.id)} className="p-1.5 text-slate-400 hover:text-red-400 hover:bg-slate-800 rounded-lg transition-colors"><Trash2 size={14}/></button>
+                    {!(user as { is_superuser?: boolean }).is_superuser
+                      && user.id !== currentUser?.id
+                      && !(user.role === 'ADMIN' && users.filter(u => u.role === 'ADMIN').length <= 1) && (
+                      <button onClick={() => handleDelete(user.id)} className="p-1.5 text-slate-400 hover:text-red-400 hover:bg-slate-800 rounded-lg transition-colors"><Trash2 size={14}/></button>
+                    )}
                   </div>
                 </div>
                 <div className="space-y-2 pt-2 border-t border-slate-800/50">
@@ -426,11 +432,14 @@ export default function Settings() {
         <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-md p-6 shadow-2xl animate-in zoom-in-95 duration-200">
             <div className="flex justify-between items-center mb-6">
-              <h2 className="text-lg font-bold text-white">{editingId ? 'Редактировать' : 'Добавить'} {activeTab === 'system' ? 'настройку' : activeTab.slice(0, -1)}</h2>
+              <h2 className="text-lg font-bold text-white">
+                {editingId ? 'Редактировать' : 'Добавить'}{' '}
+                {activeTab === 'system' ? 'настройку' : activeTab === 'users' ? 'пользователя' : activeTab.slice(0, -1)}
+              </h2>
               <button onClick={() => setIsModalOpen(false)} className="text-slate-500 hover:text-slate-300 transition-colors"><X size={20} /></button>
             </div>
             <form onSubmit={handleSave} className="space-y-4">
-              {activeTab !== 'system' && (
+              {activeTab !== 'system' && activeTab !== 'users' && (
                 <div>
                   <label className="block text-xs text-slate-400 mb-1.5">Название</label>
                   <input 

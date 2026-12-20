@@ -16,11 +16,11 @@ class UserSerializer(serializers.ModelSerializer):
         model = User
         fields = [
             'id', 'username', 'email', 'first_name', 'last_name',
-            'full_name', 'role', 'phone', 'domain', 'avatar',
+            'full_name', 'role', 'is_superuser', 'phone', 'domain', 'avatar',
             'is_active', 'date_joined', 'telegram_chat_id',
             'notify_telegram', 'notify_email', 'notify_daily_digest'
         ]
-        read_only_fields = ['date_joined']
+        read_only_fields = ['date_joined', 'is_superuser']
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

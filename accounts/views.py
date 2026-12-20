@@ -44,6 +44,10 @@ class UserViewSet(viewsets.ModelViewSet):
             raise PermissionDenied("Только администратор может удалять пользователей.")
         if instance.id == self.request.user.id:
             raise PermissionDenied("Нельзя удалить собственную учётную запись.")
+        if instance.is_superuser:
+            raise PermissionDenied("Нельзя удалить главного администратора (superuser).")
+        if instance.role == 'ADMIN' and User.objects.filter(role='ADMIN').count() <= 1:
+            raise PermissionDenied("Нельзя удалить последнего администратора в системе.")
         instance.delete()
 
     @action(detail=False, methods=['get', 'patch'], url_path='me')

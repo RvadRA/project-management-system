@@ -842,12 +842,27 @@ export default function Matching() {
             </button>
             {loading && (
               <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-[11px] text-slate-400 space-y-1">
-                {[
-                  { id: 1, label: 'Анализ требований задачи' },
-                  { id: 2, label: 'Проверка обязательных фильтров' },
-                  { id: 3, label: 'Расчёт критериев K–D и прогнозов' },
-                  { id: 4, label: 'Формирование рейтинга кандидатов' },
-                ].map(st => (
+                {(matchingMode === 'task' && taskEngine === 'staffing'
+                  ? [
+                      { id: 1, label: 'Анализ требований задачи (LLM)' },
+                      { id: 2, label: 'Проверка обязательных фильтров' },
+                      { id: 3, label: 'Расчёт критериев K, P, T, Q, A, D и прогнозов' },
+                      { id: 4, label: 'Формирование рейтинга кандидатов' },
+                    ]
+                  : matchingMode === 'task'
+                    ? [
+                        { id: 1, label: 'Анализ требований задачи (LLM)' },
+                        { id: 2, label: 'Проверка обязательных фильтров' },
+                        { id: 3, label: 'Расчёт формулы w₁–w₅, бюджета и семантики' },
+                        { id: 4, label: 'Формирование рейтинга кандидатов' },
+                      ]
+                    : [
+                        { id: 1, label: 'Проверка параметров и периода' },
+                        { id: 2, label: 'Проверка обязательных фильтров' },
+                        { id: 3, label: 'Расчёт формулы w₁–w₅ и бюджета' },
+                        { id: 4, label: 'Формирование рейтинга кандидатов' },
+                      ]
+                ).map(st => (
                   <div key={st.id} className={`flex items-center gap-2 ${loadingStep >= st.id ? 'text-violet-300' : 'text-slate-600'}`}>
                     <span className="w-1.5 h-1.5 rounded-full bg-current" />
                     <span>{st.label}</span>
