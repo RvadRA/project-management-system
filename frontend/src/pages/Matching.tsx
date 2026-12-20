@@ -105,6 +105,7 @@ export default function Matching() {
     excluded_count?: number;
     competence_filter_applied?: boolean;
     excluded_candidates?: ExcludedCandidate[];
+    related_docs?: Array<{ id?: number | null; title: string; project_id?: number | null; snippet?: string }>;
   } | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<number | ''>('');
   const { allTasks, processes, loading: dataLoading } = useAppContext();
@@ -271,6 +272,7 @@ export default function Matching() {
             excluded_count: data.excluded_count,
             competence_filter_applied: data.competence_filter_applied,
             excluded_candidates: data.excluded_candidates || [],
+            related_docs: data.related_docs || [],
           });
           setExcludedCandidates(data.excluded_candidates || []);
           setRan(true);
@@ -857,6 +859,24 @@ export default function Matching() {
                       <span className="text-amber-300"> · фильтр навыков не применялся</span>
                     )}
                   </div>
+                  {staffingMeta.related_docs && staffingMeta.related_docs.length > 0 && (
+                    <div className="rounded-lg border border-cyan-500/20 bg-cyan-500/5 px-4 py-2.5 text-xs text-slate-300">
+                      <div className="font-semibold text-cyan-300 mb-1">
+                        Связанные документы базы знаний (RAG, {staffingMeta.related_docs.length}):
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {staffingMeta.related_docs.map((doc, idx) => (
+                          <span
+                            key={doc.id ?? idx}
+                            title={doc.snippet || doc.title}
+                            className="inline-flex items-center rounded border border-cyan-500/30 bg-slate-900/60 px-2 py-0.5 text-[11px] text-cyan-100"
+                          >
+                            {doc.title}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                   {excludedCandidates.length > 0 && (
                     <div className="rounded-lg border border-amber-500/20 bg-amber-500/5 px-4 py-3 text-xs text-slate-300">
                       <button

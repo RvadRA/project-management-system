@@ -557,6 +557,7 @@ class MatchingViewSet(viewsets.ViewSet):
                 task=task,
                 required_skills=required_skills,
                 apply_filters=bool(apply_filters),
+                user=request.user,
             )
         except StaffingSchemaUnavailable as exc:
             return Response({'error': str(exc), 'code': 'schema_unavailable'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)

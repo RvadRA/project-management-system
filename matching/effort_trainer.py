@@ -25,18 +25,34 @@ class StaffingEffortTrainer:
     DEADLINE_CRITERIA_CODES = ["K", "P", "T", "Q", "A", "D"]
 
     @classmethod
-    def fetch_training_data(cls) -> Dict[str, Any]:
+    def default_schema_version(cls) -> Optional[str]:
+        """Возвращает 'v2.0-asof', если в БД есть чистые исторические снимки, иначе None."""
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT 1 FROM ai_staffing.task_assignment_snapshots WHERE feature_schema_version = 'v2.0-asof' LIMIT 1;"
+                )
+                return 'v2.0-asof' if cursor.fetchone() else None
+        except Exception:
+            return None
+
+    @classmethod
+    def fetch_training_data(cls, feature_schema_version: Optional[str] = None) -> Dict[str, Any]:
         """
         Извлекает обучающую выборку из связки task_assignment_snapshots,
-        task_executions и task_outcomes.
+        task_executions и task_outcomes в хронологическом порядке (time_holdout).
         """
+        schema_ver = feature_schema_version if feature_schema_version is not None else cls.default_schema_version()
+        where_extra = " AND tas.feature_schema_version = %s" if schema_ver else ""
+        params = [schema_ver] if schema_ver else []
         with connection.cursor() as cursor:
-            cursor.execute("""
+            cursor.execute(f"""
                 SELECT DISTINCT ON (tas.snapshot_id)
                     tas.criterion_k, tas.criterion_p, tas.criterion_t,
                     tas.criterion_q, tas.criterion_a, tas.criterion_d,
                     tex.planned_effort_hours, tex.actual_effort_hours,
-                    tout.on_time, tout.delay_hours, tout.effort_deviation_pct
+                    tout.on_time, tout.delay_hours, tout.effort_deviation_pct,
+                    COALESCE(tex.completed_at, tout.assessed_at, tas.captured_at) AS event_at
                 FROM ai_staffing.task_assignment_snapshots tas
                 JOIN ai_staffing.task_assignments ta ON ta.assignment_id = tas.assignment_id
                 JOIN ai_staffing.task_executions tex ON (
@@ -45,10 +61,13 @@ class StaffingEffortTrainer:
                 JOIN ai_staffing.task_outcomes tout ON tout.execution_id = tex.execution_id
                 WHERE tas.criterion_k IS NOT NULL
                   AND tex.actual_effort_hours IS NOT NULL
-                  AND tex.planned_effort_hours > 0
+                  AND tex.planned_effort_hours > 0{where_extra}
                 ORDER BY tas.snapshot_id, tout.assessed_at DESC;
-            """)
+            """, params)
             rows = cursor.fetchall()
+
+        if rows:
+            rows = sorted(rows, key=lambda r: (r[11] or timezone.now()))
 
         if not rows:
             return {
@@ -118,9 +137,11 @@ class StaffingEffortTrainer:
         planned = data["planned_hours"]
         actual = data["actual_hours"]
 
-        X_train, X_test, y_train, y_test, p_train, p_test, a_train, a_test = train_test_split(
-            X, y, planned, actual, test_size=0.25, random_state=42
-        )
+        split_idx = max(1, min(sample_size - 1, int(sample_size * 0.75)))
+        X_train, X_test = X[:split_idx], X[split_idx:]
+        y_train, y_test = y[:split_idx], y[split_idx:]
+        p_train, p_test = planned[:split_idx], planned[split_idx:]
+        a_train, a_test = actual[:split_idx], actual[split_idx:]
 
         model = Ridge(alpha=1.0)
         model.fit(X_train, y_train)
@@ -214,18 +235,22 @@ class StaffingEffortTrainer:
                 ON CONFLICT (model_version_id, criterion_code) DO NOTHING;
             """, [model_version_id, intercept])
 
-            # 5. Метрики
+            # 5. Метрики (на независимом temporal test)
+            lo_test = p_test * np.exp(y_pred + quantile_residuals["q10"])
+            hi_test = p_test * np.exp(y_pred + quantile_residuals["q90"])
+            p10_p90_coverage = float(np.mean((a_test >= lo_test) & (a_test <= hi_test))) if len(a_test) > 0 else 0.0
             metrics_to_store = [
                 ("mae", mae),
                 ("rmse", rmse),
                 ("baseline_mae", baseline_mae),
                 ("mae_diff", mae_diff),
+                ("p10_p90_coverage", p10_p90_coverage),
             ]
             for mname, mval in metrics_to_store:
                 cursor.execute("""
                     INSERT INTO ai_staffing.model_metrics (
                         model_version_id, metric_name, metric_value, dataset_type
-                    ) VALUES (%s, %s, %s, 'test');
+                    ) VALUES (%s, %s, %s, 'time_holdout');
                 """, [model_version_id, mname, mval])
 
             # 6. Активация при auto_activate и gate_passed
@@ -277,10 +302,14 @@ class StaffingEffortTrainer:
         if len(unique_classes) < 2:
             raise ValueError("Выборка содержит только один класс сроков. Требуются как своевременные, так и задержанные задачи.")
 
-        can_stratify = len(y) >= 20 and int(np.min(class_counts)) >= 2
-        X_train, X_test, y_train, y_test = train_test_split(
-            X, y, test_size=0.25, random_state=42, stratify=y if can_stratify else None
-        )
+        split_idx = max(1, min(sample_size - 1, int(sample_size * 0.75)))
+        X_train, X_test = X[:split_idx], X[split_idx:]
+        y_train, y_test = y[:split_idx], y[split_idx:]
+        if len(np.unique(y_train)) < 2 or len(np.unique(y_test)) < 2:
+            can_stratify = len(y) >= 20 and int(np.min(class_counts)) >= 2
+            X_train, X_test, y_train, y_test = train_test_split(
+                X, y, test_size=0.25, random_state=42, stratify=y if can_stratify else None
+            )
 
         model = LogisticRegression(C=1.0, solver='lbfgs', max_iter=500)
         model.fit(X_train, y_train)

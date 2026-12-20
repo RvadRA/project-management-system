@@ -24,6 +24,9 @@ export interface StaffingCandidate {
     direction: 'positive' | 'negative' | 'neutral';
   }>;
   predicted_effort_hours?: number | null;
+  effort_p10_hours?: number | null;
+  effort_p50_hours?: number | null;
+  effort_p90_hours?: number | null;
   effort_ratio?: number | null;
   effort_risk_pct?: number;
   effort_source?: 'active_ml' | 'heuristic_fallback';
@@ -167,6 +170,11 @@ export default function StaffingCandidateCard({
             <span className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800/60 px-2.5 py-1 text-slate-300">
               <Clock className="w-3 h-3 text-cyan-400" />
               Прогноз: <strong className="text-white">{candidate.predicted_effort_hours} ч</strong>
+              {candidate.effort_p10_hours != null && candidate.effort_p90_hours != null && (
+                <span className="text-[10px] text-slate-400">
+                  (P10–P90: {candidate.effort_p10_hours}–{candidate.effort_p90_hours} ч)
+                </span>
+              )}
               {candidate.effort_risk_pct ? ` (+${candidate.effort_risk_pct}% риск)` : ''}
               <span className="text-[10px] text-slate-400">· {effortTag}</span>
             </span>
