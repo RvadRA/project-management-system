@@ -327,6 +327,8 @@ class MatchingViewSet(viewsets.ViewSet):
         try:
             active_model = StaffingService.get_active_model()
             all_versions = StaffingMLTrainer.list_all_versions()
+            data_schema = StaffingMLTrainer.default_schema_version()
+            training_data = StaffingMLTrainer.training_data_diagnostics(data_schema)
             effort_model = StaffingService.get_active_model_by_name("staffing_effort_model")
             deadline_model = StaffingService.get_active_model_by_name("staffing_deadline_model")
 
@@ -410,6 +412,7 @@ class MatchingViewSet(viewsets.ViewSet):
             'active_model_warnings': active_model_warnings,
             'model_comparisons': comparisons,
             'available_schema_versions': available_schema_versions,
+            'training_data': training_data,
             'db_label': connection.settings_dict.get('NAME') if django_settings.DEBUG else None,
             'all_versions': all_versions,
         })
@@ -484,6 +487,32 @@ class MatchingViewSet(viewsets.ViewSet):
             return Response({'error': 'model_version_id is required'}, status=status.HTTP_400_BAD_REQUEST)
         actor = request.user.username if request.user and request.user.is_authenticated else 'admin'
         try:
+            from django.db import connection
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT model_name, model_status, model_type, algorithm, artifact_uri "
+                    "FROM ai_staffing.model_versions WHERE model_version_id = %s;",
+                    [model_version_id],
+                )
+                version = cursor.fetchone()
+            if not version:
+                return Response({'error': 'Версия модели не найдена.'}, status=status.HTTP_404_NOT_FOUND)
+            model_name, model_status, model_type, algorithm, artifact_uri = version
+            if model_name != 'staffing_recommendation_model':
+                return Response(
+                    {'error': 'Эта версия относится к другой задаче и не может стать моделью подбора.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if model_type == 'statistical' and model_status not in ('approved', 'active'):
+                return Response(
+                    {'error': 'ML-версия не прошла Evaluation Gate и не может быть активирована.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            if model_type == 'statistical' and algorithm == 'catboost' and not artifact_uri:
+                return Response(
+                    {'error': 'CatBoost нельзя активировать: артефакт модели не сохранён, production-подбор не сможет выполнить её предсказание.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
             StaffingMLTrainer.activate_version(model_version_id, actor=actor)
             return Response({'status': 'activated', 'model_version_id': model_version_id})
         except Exception as e:

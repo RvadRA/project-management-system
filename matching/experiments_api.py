@@ -407,6 +407,7 @@ def _build_run_record(run_dir: Path) -> Dict[str, Any]:
     started_at = config.get("started_at_utc") or config.get("created_at_utc")
     finished_at = config.get("finished_at_utc") or config.get("created_at_utc")
     duration_seconds = config.get("duration_seconds")
+    duration_note = None
     if not isinstance(duration_seconds, (int, float)):
         s_dt = _parse_iso_dt(started_at)
         f_dt = _parse_iso_dt(finished_at)
@@ -414,6 +415,13 @@ def _build_run_record(run_dir: Path) -> Dict[str, Any]:
             duration_seconds = round((f_dt - s_dt).total_seconds(), 3)
         else:
             duration_seconds = None
+    # Older result bundles sometimes wrote a placeholder 0.0 even though the
+    # run contains evaluated rows. A method latency is not the wall duration,
+    # so report the duration as unknown instead of presenting a false value.
+    has_evaluated_rows = any(int(row.get("tasks") or 0) > 0 for row in summary)
+    if duration_seconds == 0 and has_evaluated_rows:
+        duration_seconds = None
+        duration_note = "В старом отчёте сохранён ноль; фактическое общее время восстановить нельзя."
 
     sci = _compute_scientific_summary(summary)
     best_ndcg = sci["best_by_metric"].get("ndcg3")
@@ -447,6 +455,7 @@ def _build_run_record(run_dir: Path) -> Dict[str, Any]:
         "started_at": started_at,
         "finished_at": finished_at,
         "duration_seconds": duration_seconds,
+        "duration_note": duration_note,
         "duration_ms": round(duration_seconds * 1000, 1) if isinstance(duration_seconds, (int, float)) else None,
         "error_count": len(errors) if isinstance(errors, list) else total_errors,
         "key_result": key_result,
@@ -727,7 +736,9 @@ class ExperimentsViewSet(viewsets.ViewSet):
         if not run_dir.exists():
             return Response({"error": "Эксперимент не найден."}, status=status.HTTP_404_NOT_FOUND)
 
-        fmt = str(request.query_params.get("format") or "json").lower()
+        # `format` is reserved by DRF for renderer negotiation. Values like
+        # csv/html are rejected with 404 before this action is called.
+        fmt = str(request.query_params.get("export_format") or "json").lower()
         rec = _build_run_record(run_dir)
         config = _read_json(run_dir / "run_config.json") or {}
         errors = _read_json(run_dir / "errors.json") or []

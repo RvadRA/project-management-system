@@ -26,6 +26,7 @@ interface CoefficientPoint {
 
 interface QualityReport {
   sample_size?: number;
+  time_holdout_algorithm?: string;
   class_distribution?: Record<string, number>;
   vif?: Record<string, number | null>;
   high_vif_features?: string[];
@@ -158,14 +159,16 @@ export default function StaffingAnalyticsModal({ onClose }: { onClose: () => voi
                   <div className="text-xl font-bold text-emerald-300">{data.counts.task_outcomes ?? 0}</div>
                 </div>
                 <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
-                  <div className="text-[11px] text-slate-400">Обучающие примеры</div>
+                  <div className="text-[11px] text-slate-400" title="Строки записываются отдельно на каждый обучающий запуск; одинаковые исходы могут повторяться в разных версиях.">Строки обучающих запусков</div>
                   <div className="text-xl font-bold text-indigo-300">{data.counts.model_training_examples ?? 0}</div>
+                  <div className="text-[10px] text-slate-500">Уникальных исходов: {data.counts.unique_training_examples ?? 0}</div>
                 </div>
                 <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
-                  <div className="text-[11px] text-slate-400">Acceptance Rate</div>
+                  <div className="text-[11px] text-slate-400" title="Доля решений руководителя, в которых был назначен рекомендованный кандидат. Считается только по журналу assignment_decisions.">Acceptance Rate руководителей</div>
                   <div className="text-xl font-bold text-amber-300">
-                    {data.acceptance_rate !== null ? `${Math.round(data.acceptance_rate * 100)}%` : 'н/д'}
+                    {data.acceptance_rate !== null ? `${Math.round(data.acceptance_rate * 100)}%` : 'нет решений'}
                   </div>
+                  <div className="text-[10px] text-slate-500">Решений: {data.total_decisions}</div>
                 </div>
               </div>
 
@@ -233,11 +236,17 @@ export default function StaffingAnalyticsModal({ onClose }: { onClose: () => voi
                     <div className="space-y-2 text-xs">
                       {qr.time_holdout && (
                         <div className="flex flex-wrap gap-3 text-slate-300">
-                          <span>TH ROC-AUC: <strong className="text-white font-mono">{qr.time_holdout.roc_auc ?? 'н/д'}</strong></span>
+                          <span>
+                            Time Holdout ({qr.time_holdout_algorithm || 'LogReg, старый расчёт'}) ROC-AUC:{' '}
+                            <strong className="text-white font-mono">{qr.time_holdout.roc_auc ?? 'н/д'}</strong>
+                          </span>
                           <span>Brier: <strong className="text-white font-mono">{qr.time_holdout.brier_score ?? 'н/д'}</strong></span>
                           <span>ECE: <strong className="text-white font-mono">{qr.time_holdout.calibration_ece ?? 'н/д'}</strong></span>
                         </div>
                       )}
+                      <p className="text-slate-400">
+                        Time Holdout — проверка на более позднем временном отрезке. VIF оценивает взаимную зависимость признаков; «н/д» означает константный признак или слишком мало значений. PSI ≥ 0.2 — сигнал дрейфа признака, а не ошибка обучения.
+                      </p>
                       {qr.vif && (
                         <div className="text-slate-300">
                           <span className="text-slate-400">VIF: </span>

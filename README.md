@@ -4,6 +4,37 @@
 
 > **Тема магистерской диссертации:** «Разработка интеллектуальной системы подбора исполнителей в системе управления IT-проектами на основе использования большой языковой модели».
 
+## Быстрый запуск для проверки проекта
+
+Для первого запуска нужны Git и Docker Desktop с Docker Compose. В корне клонированного репозитория выполните:
+
+```bash
+git clone https://github.com/RvadRA/project-management-system.git
+cd project-management-system
+cp .env.example .env
+docker compose up --build -d
+```
+
+В Windows PowerShell команда копирования файла выглядит так:
+
+```powershell
+Copy-Item .env.example .env
+docker compose up --build -d
+```
+
+После готовности контейнеров откройте `http://localhost:5173`. Чтобы получить демонстрационные проекты, задачи и сотрудников, выполните один раз:
+
+```bash
+docker compose exec backend python manage.py seed_data
+docker compose exec backend python manage.py import_synthetic_v2 --prefix REVIEW --shift-months 12
+```
+
+Войдите под локальной демонстрационной учётной записью `admin` / `admin123`. Это общедоступный пароль только для локального просмотра; не используйте его на сервере и не публикуйте приложение в интернет с этой учётной записью. Повторный запуск команд безопасен для данных с префиксом `REVIEW`; импорт обновляет только записи этого синтетического набора. Основная фикстура содержит 30 синтетических сотрудников и 300 задач. Это сгенерированные данные, а не копия пользовательской или рабочей базы.
+
+Остановка без удаления базы: `docker compose down`. Docker volume сохраняется. Не запускайте `docker compose down -v`, если хотите сохранить данные.
+
+Локальная Ollama не обязательна для просмотра приложения: без неё AI Staffing использует доступные fallback-методы. Чтобы проверить LLM и эмбеддинги, отдельно установите Ollama и модели `qwen3:4b` и `qwen3-embedding:0.6b`; см. раздел [Локальный ИИ](#локальный-ии-ollama--опционально).
+
 ## Основной стек
 
 - **Backend:** Python 3.14, Django 6.0, Django REST Framework, SimpleJWT, Celery + Redis

@@ -139,6 +139,8 @@ def status():
             'hint': provider.setup_hint(),
             'available': health['available'],
             'model_installed': health.get('model_installed'),
+            'installed_models': health.get('installed_models', []),
+            'model': getattr(provider, 'model', None),
             'error': health.get('error', ''),
             'paused': {},
         })

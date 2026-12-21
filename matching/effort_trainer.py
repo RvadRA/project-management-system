@@ -47,12 +47,13 @@ class StaffingEffortTrainer:
         params = [schema_ver] if schema_ver else []
         with connection.cursor() as cursor:
             cursor.execute(f"""
-                SELECT DISTINCT ON (tas.snapshot_id)
+                SELECT DISTINCT ON (tex.execution_id)
                     tas.criterion_k, tas.criterion_p, tas.criterion_t,
                     tas.criterion_q, tas.criterion_a, tas.criterion_d,
                     tex.planned_effort_hours, tex.actual_effort_hours,
                     tout.on_time, tout.delay_hours, tout.effort_deviation_pct,
-                    COALESCE(tex.completed_at, tout.assessed_at, tas.captured_at) AS event_at
+                    COALESCE(tex.completed_at, tout.assessed_at, tas.captured_at) AS event_at,
+                    tout.assessed_at
                 FROM ai_staffing.task_assignment_snapshots tas
                 JOIN ai_staffing.task_assignments ta ON ta.assignment_id = tas.assignment_id
                 JOIN ai_staffing.task_executions tex ON (
@@ -60,9 +61,10 @@ class StaffingEffortTrainer:
                   OR (tex.task_id = ta.task_id AND tex.employee_id = ta.employee_id))
                 JOIN ai_staffing.task_outcomes tout ON tout.execution_id = tex.execution_id
                 WHERE tas.criterion_k IS NOT NULL
+                  AND tas.captured_at <= COALESCE(tex.completed_at, tout.assessed_at)
                   AND tex.actual_effort_hours IS NOT NULL
                   AND tex.planned_effort_hours > 0{where_extra}
-                ORDER BY tas.snapshot_id, tout.assessed_at DESC;
+                ORDER BY tex.execution_id, tas.captured_at DESC, tout.assessed_at DESC;
             """, params)
             rows = cursor.fetchall()
 
@@ -78,6 +80,7 @@ class StaffingEffortTrainer:
                 "actual_hours": np.empty((0,)),
                 "X_deadline": np.empty((0, 6)),
                 "y_deadline": np.empty((0,)),
+                "latest_outcome_at": None,
             }
 
         X_effort_list = []
@@ -112,7 +115,26 @@ class StaffingEffortTrainer:
             "actual_hours": np.array(actual_list, dtype=np.float64),
             "X_deadline": np.array(X_deadline_list, dtype=np.float64),
             "y_deadline": np.array(y_deadline_list, dtype=np.int32),
+            "latest_outcome_at": max((r[12] for r in rows if r[12] is not None), default=None),
         }
+
+    @classmethod
+    def _existing_model_if_no_new_outcomes(cls, model_name: str, latest_outcome_at) -> Optional[str]:
+        if latest_outcome_at is None:
+            return None
+        with connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT mv.version_label, mtr.training_finished_at
+                FROM ai_staffing.model_versions mv
+                JOIN ai_staffing.model_training_runs mtr ON mtr.training_run_id = mv.training_run_id
+                WHERE mv.model_name = %s
+                ORDER BY mtr.training_finished_at DESC, mv.created_at DESC
+                LIMIT 1;
+            """, [model_name])
+            row = cursor.fetchone()
+        if row and row[1] and latest_outcome_at <= row[1]:
+            return row[0]
+        return None
 
     @classmethod
     def train_effort_model(
@@ -131,6 +153,18 @@ class StaffingEffortTrainer:
 
         if sample_size < 10:
             raise ValueError(f"Недостаточно данных для обучения модели трудозатрат (найдено {sample_size}, требуется минимум 10).")
+        existing_version = cls._existing_model_if_no_new_outcomes(
+            "staffing_effort_model", data.get("latest_outcome_at")
+        )
+        if existing_version:
+            return {
+                "status": "skipped",
+                "reason": "no_new_outcomes",
+                "message": "С момента предыдущего обучения не добавлялись новые исходы.",
+                "version_label": existing_version,
+                "model_name": "staffing_effort_model",
+                "sample_size": sample_size,
+            }
 
         X = data["X_effort"]
         y = data["y_effort"]
@@ -294,6 +328,18 @@ class StaffingEffortTrainer:
 
         if sample_size < 10:
             raise ValueError(f"Недостаточно данных для обучения модели сроков (найдено {sample_size}, требуется минимум 10).")
+        existing_version = cls._existing_model_if_no_new_outcomes(
+            "staffing_deadline_model", data.get("latest_outcome_at")
+        )
+        if existing_version:
+            return {
+                "status": "skipped",
+                "reason": "no_new_outcomes",
+                "message": "С момента предыдущего обучения не добавлялись новые исходы.",
+                "version_label": existing_version,
+                "model_name": "staffing_deadline_model",
+                "sample_size": sample_size,
+            }
 
         X = data["X_deadline"]
         y = data["y_deadline"]

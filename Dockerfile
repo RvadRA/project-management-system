@@ -17,7 +17,15 @@ RUN pip install --upgrade pip && pip install -r requirements.txt
 
 COPY . /app/
 
-RUN mkdir -p /app/staticfiles /app/media
+RUN mkdir -p /app/staticfiles /app/media \
+    && groupadd --system pms \
+    && useradd --system --gid pms --home-dir /app --no-create-home pms \
+    && chown -R pms:pms /app/staticfiles /app/media
+
+# Gunicorn and Celery should not run with container root privileges. The
+# application source stays readable; only runtime output directories are owned
+# by this account.
+USER pms
 
 EXPOSE 8000
 

@@ -71,7 +71,12 @@ class OllamaProvider(Provider):
                 'model_installed': False,
                 'error': f'модель {self.model} не найдена в Ollama',
             }
-        return {'available': True, 'model_installed': True, 'error': ''}
+        return {
+            'available': True,
+            'model_installed': True,
+            'installed_models': sorted(name for name in names if name),
+            'error': '',
+        }
 
     def _error_from(self, response):
         code = response.status_code

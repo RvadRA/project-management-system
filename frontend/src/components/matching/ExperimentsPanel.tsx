@@ -67,6 +67,7 @@ interface ExperimentRecord {
   started_at?: string | null;
   finished_at?: string | null;
   duration_seconds?: number | null;
+  duration_note?: string | null;
   duration_ms?: number;
   error_count?: number;
   error?: string | null;
@@ -206,10 +207,49 @@ export default function ExperimentsPanel() {
     }
   };
 
-  const handleExport = (runId: string, format: 'csv' | 'json' | 'html') => {
-    const base = api.defaults.baseURL || '/api';
-    const url = `${base}/matching/experiments/${encodeURIComponent(runId)}/export/?format=${format}`;
-    window.open(url, '_blank', 'noopener,noreferrer');
+  const handleExport = async (runId: string, format: 'csv' | 'json' | 'html') => {
+    const reportWindow = format === 'html' ? window.open('', '_blank') : null;
+    try {
+      const response = await api.get(
+        `/matching/experiments/${encodeURIComponent(runId)}/export/`,
+        { params: { export_format: format }, responseType: 'blob' },
+      );
+      const disposition = String(response.headers['content-disposition'] || '');
+      const utfName = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+      const plainName = disposition.match(/filename="?([^";]+)"?/i);
+      const fileName = utfName
+        ? decodeURIComponent(utfName[1])
+        : plainName?.[1] || `${runId}.${format === 'html' ? 'html' : format}`;
+      const blobUrl = URL.createObjectURL(response.data);
+
+      if (format === 'html' && reportWindow) {
+        reportWindow.location.href = blobUrl;
+        reportWindow.opener = null;
+        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+      } else {
+        reportWindow?.close();
+        const link = document.createElement('a');
+        link.href = blobUrl;
+        link.download = fileName;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(blobUrl);
+      }
+    } catch (err: unknown) {
+      reportWindow?.close();
+      const data = (err as { response?: { data?: Blob } })?.response?.data;
+      if (data instanceof Blob) {
+        try {
+          const payload = JSON.parse(await data.text()) as { error?: string };
+          setError(payload.error || 'Не удалось скачать результат эксперимента.');
+          return;
+        } catch {
+          // Use the generic message for non-JSON server errors.
+        }
+      }
+      setError('Не удалось скачать результат эксперимента. Проверьте авторизацию и наличие файлов запуска.');
+    }
   };
 
   const toggleMethod = (m: string) => {
@@ -360,7 +400,7 @@ export default function ExperimentsPanel() {
                       <td className="px-3 py-2 font-mono text-slate-400">
                         {typeof exp.duration_seconds === 'number'
                           ? `${exp.duration_seconds.toFixed(1)} с`
-                          : '—'}
+                          : <span title={exp.duration_note || 'Длительность не сохранена'}>н/д</span>}
                       </td>
                       <td className="px-3 py-2 text-slate-200">{exp.key_result || '—'}</td>
                       <td className="px-3 py-2 text-right">
@@ -386,7 +426,7 @@ export default function ExperimentsPanel() {
                               type="button"
                               onClick={e => { e.stopPropagation(); handleExport(exp.run_id, 'html'); }}
                               className="inline-flex items-center gap-1 px-2 py-1 rounded bg-indigo-600/70 hover:bg-indigo-500 text-white text-[10px]"
-                              title="Открыть отчёт / PDF"
+                              title="Открыть отчёт и при необходимости сохранить его в PDF"
                             >
                               Отчёт
                             </button>
@@ -436,7 +476,7 @@ export default function ExperimentsPanel() {
                   onClick={() => handleExport(selectedDetail.run_id, 'html')}
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600/80 hover:bg-indigo-500 text-xs text-white"
                 >
-                  <Download size={12} /> Отчёт / PDF
+                  <Download size={12} /> Отчёт (HTML)
                 </button>
               </div>
             </div>

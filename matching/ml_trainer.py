@@ -82,6 +82,98 @@ class StaffingMLTrainer:
     CRITERIA_CODES = ["K", "P", "T", "Q", "A", "D"]
 
     @classmethod
+    def find_identical_training_version(
+        cls,
+        X: np.ndarray,
+        y: np.ndarray,
+        meta_rows: List[Dict[str, Any]],
+        algorithm: str,
+        class_weight: Optional[str],
+        calibrate: bool,
+        feature_schema_version: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        """Find an existing version trained on the same examples and configuration."""
+        if not meta_rows or len(meta_rows) != len(y):
+            return None
+
+        current_examples: Dict[str, Dict[str, Any]] = {}
+        for idx, meta in enumerate(meta_rows):
+            execution_id = str(meta.get("execution_id") or "")
+            if not execution_id:
+                return None
+            current_examples.setdefault(execution_id, {
+                "features": {
+                    code: round(float(X[idx, col]), 6)
+                    for col, code in enumerate(cls.CRITERIA_CODES)
+                },
+                "targets": {
+                    "target_success": int(y[idx]),
+                    "quality_score": meta.get("quality_score"),
+                    "on_time": meta.get("on_time"),
+                    "effort_deviation_pct": meta.get("effort_deviation_pct"),
+                },
+            })
+
+        with connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT model_version_id, version_label, hyperparameters, training_run_id
+                           , model_status
+                FROM ai_staffing.model_versions
+                WHERE model_name = 'staffing_recommendation_model'
+                  AND model_type = 'statistical'
+                  AND algorithm = %s
+                  AND training_run_id IS NOT NULL
+                ORDER BY created_at DESC;
+            """, [algorithm])
+            candidates = cursor.fetchall()
+
+            for model_version_id, version_label, hyperparameters, training_run_id, model_status in candidates:
+                if isinstance(hyperparameters, str):
+                    hyperparameters = json.loads(hyperparameters)
+                hyperparameters = hyperparameters or {}
+                if (
+                    hyperparameters.get("class_weight") != class_weight
+                    or bool(hyperparameters.get("calibrated", True)) != calibrate
+                    or hyperparameters.get("feature_schema_version") != feature_schema_version
+                ):
+                    continue
+
+                cursor.execute("""
+                    SELECT execution_id, features, targets
+                    FROM ai_staffing.model_training_examples
+                    WHERE training_run_id = %s;
+                """, [training_run_id])
+                stored_rows = cursor.fetchall()
+                if len(stored_rows) != len(current_examples):
+                    continue
+
+                stored_examples: Dict[str, Dict[str, Any]] = {}
+                for execution_id, features, targets in stored_rows:
+                    if isinstance(features, str):
+                        features = json.loads(features)
+                    if isinstance(targets, str):
+                        targets = json.loads(targets)
+                    stored_examples[str(execution_id)] = {
+                        "features": features,
+                        "targets": targets,
+                    }
+                if stored_examples == current_examples:
+                    cursor.execute("""
+                        SELECT metric_name, metric_value
+                        FROM ai_staffing.model_metrics
+                        WHERE model_version_id = %s AND dataset_type = 'test';
+                    """, [model_version_id])
+                    metrics = {str(name): float(value) for name, value in cursor.fetchall()}
+                    return {
+                        "model_version_id": str(model_version_id),
+                        "version_label": version_label,
+                        "sample_size": len(stored_examples),
+                        "model_status": model_status,
+                        "metrics": metrics,
+                    }
+        return None
+
+    @classmethod
     def fetch_training_data_with_meta(
         cls,
         feature_schema_version: Optional[str] = None,
@@ -107,12 +199,18 @@ class StaffingMLTrainer:
             where_clauses.append("COALESCE(tout.outcome_labels->>'synthetic', 'false') <> 'true'")
             where_clauses.append("COALESCE(tout.assessed_by, '') <> 'synthetic_backfill'")
         where_clauses.append(
+            "tout.accepted IS NOT NULL"
+        )
+        # A missing quality/defect observation is unknown, not a negative label.
+        # Treating NULL as class 0 silently poisoned the training target.
+        where_clauses.append("tout.critical_defects IS NOT NULL")
+        where_clauses.append(
             "(tout.outcome_labels->>'target_success' IS NULL OR tout.outcome_labels->>'target_success' IN ('true', 'false'))"
         )
         where_sql = " AND ".join(where_clauses)
         with connection.cursor() as cursor:
             cursor.execute(f"""
-                SELECT DISTINCT ON (tas.snapshot_id)
+                SELECT DISTINCT ON (tex.execution_id)
                     tas.criterion_k,
                     tas.criterion_p,
                     tas.criterion_t,
@@ -134,7 +232,8 @@ class StaffingMLTrainer:
                     COALESCE(tex.completed_at, tout.assessed_at, tas.captured_at) AS event_at,
                     tout.quality_score,
                     tout.on_time,
-                    tout.effort_deviation_pct
+                    tout.effort_deviation_pct,
+                    tout.assessed_at
                 FROM ai_staffing.task_assignment_snapshots tas
                 JOIN ai_staffing.task_assignments ta ON ta.assignment_id = tas.assignment_id
                 JOIN ai_staffing.task_executions tex ON (
@@ -143,7 +242,8 @@ class StaffingMLTrainer:
                 )
                 JOIN ai_staffing.task_outcomes tout ON tout.execution_id = tex.execution_id
                 WHERE {where_sql}
-                ORDER BY tas.snapshot_id, tout.assessed_at DESC;
+                  AND tas.captured_at <= COALESCE(tex.completed_at, tout.assessed_at)
+                ORDER BY tex.execution_id, tas.captured_at DESC, tout.assessed_at DESC;
             """, params)
             rows = cursor.fetchall()
 
@@ -165,6 +265,7 @@ class StaffingMLTrainer:
                 "quality_score": float(r[13]) if r[13] is not None else None,
                 "on_time": bool(r[14]) if r[14] is not None else None,
                 "effort_deviation_pct": float(r[15]) if r[15] is not None else None,
+                "outcome_assessed_at": r[16],
             }
             for r in rows
         ]
@@ -182,6 +283,164 @@ class StaffingMLTrainer:
                 return "v2.0-asof" if cursor.fetchone() else None
         except Exception:
             return None
+
+    @classmethod
+    def training_data_diagnostics(cls, feature_schema_version: Optional[str] = None) -> Dict[str, Any]:
+        """Explain how snapshots and outcomes flow into the eligible ML sample."""
+        with connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT
+                    COUNT(DISTINCT tas.snapshot_id) AS snapshots,
+                    COUNT(DISTINCT tas.snapshot_id) FILTER (WHERE ta.assignment_id IS NOT NULL) AS assigned,
+                    COUNT(DISTINCT tas.snapshot_id) FILTER (WHERE tex.execution_id IS NOT NULL) AS executed,
+                    COUNT(DISTINCT tas.snapshot_id) FILTER (WHERE tout.outcome_id IS NOT NULL) AS has_outcome,
+                    COUNT(DISTINCT tas.snapshot_id) FILTER (WHERE tout.data_quality_status = 'valid') AS valid_quality,
+                    COUNT(DISTINCT tas.snapshot_id) FILTER (
+                        WHERE COALESCE(tout.outcome_labels->>'synthetic', 'false') <> 'true'
+                          AND COALESCE(tout.assessed_by, '') <> 'synthetic_backfill'
+                    ) AS non_synthetic,
+                    COUNT(DISTINCT tex.execution_id) FILTER (
+                        WHERE tout.accepted IS NOT NULL AND tout.critical_defects IS NOT NULL
+                          AND tas.captured_at <= COALESCE(tex.completed_at, tout.assessed_at)
+                          AND tas.criterion_k IS NOT NULL
+                          AND (%s::text IS NULL OR tas.feature_schema_version = %s::text)
+                          AND tout.data_quality_status = 'valid'
+                          AND COALESCE(tout.outcome_labels->>'synthetic', 'false') <> 'true'
+                          AND COALESCE(tout.assessed_by, '') <> 'synthetic_backfill'
+                          AND (tout.outcome_labels->>'target_success' IS NULL
+                               OR tout.outcome_labels->>'target_success' IN ('true', 'false'))
+                    ) AS eligible
+                    , COUNT(DISTINCT tex.execution_id) FILTER (
+                        WHERE tout.accepted IS NOT NULL AND tout.critical_defects IS NOT NULL
+                          AND tas.captured_at <= COALESCE(tex.completed_at, tout.assessed_at)
+                          AND tas.criterion_k IS NOT NULL
+                          AND (%s::text IS NULL OR tas.feature_schema_version = %s::text)
+                          AND tout.data_quality_status = 'valid'
+                          AND COALESCE(tout.outcome_labels->>'synthetic', 'false') <> 'true'
+                          AND COALESCE(tout.assessed_by, '') <> 'synthetic_backfill'
+                          AND tout.accepted IS TRUE AND tout.critical_defects = 0
+                          AND (tout.outcome_labels->>'target_success' IS NULL OR tout.outcome_labels->>'target_success' = 'true')
+                    ) AS positive_examples
+                    , COUNT(DISTINCT tex.execution_id) FILTER (
+                        WHERE tout.accepted IS NOT NULL AND tout.critical_defects IS NOT NULL
+                          AND tas.captured_at <= COALESCE(tex.completed_at, tout.assessed_at)
+                          AND tas.criterion_k IS NOT NULL
+                          AND (%s::text IS NULL OR tas.feature_schema_version = %s::text)
+                          AND tout.data_quality_status = 'valid'
+                          AND COALESCE(tout.outcome_labels->>'synthetic', 'false') <> 'true'
+                          AND COALESCE(tout.assessed_by, '') <> 'synthetic_backfill'
+                          AND NOT (tout.accepted IS TRUE AND tout.critical_defects = 0
+                                   AND (tout.outcome_labels->>'target_success' IS NULL OR tout.outcome_labels->>'target_success' = 'true'))
+                    ) AS negative_examples
+                    , (SELECT COUNT(*) FROM ai_staffing.task_assignments) AS assignment_rows
+                    , (SELECT COUNT(*) FROM ai_staffing.task_outcomes) AS outcome_rows
+                    , (SELECT COUNT(*) FROM ai_staffing.model_training_examples) AS stored_training_examples
+                    , (SELECT COUNT(DISTINCT execution_id) FROM ai_staffing.model_training_examples) AS stored_unique_examples
+                FROM ai_staffing.task_assignment_snapshots tas
+                RIGHT JOIN (SELECT 1) AS anchor ON TRUE
+                LEFT JOIN ai_staffing.task_assignments ta ON ta.assignment_id = tas.assignment_id
+                LEFT JOIN ai_staffing.task_executions tex ON (
+                    (tex.assignment_id IS NOT NULL AND tex.assignment_id = ta.assignment_id)
+                    OR (tex.task_id = ta.task_id AND tex.employee_id = ta.employee_id)
+                )
+                LEFT JOIN ai_staffing.task_outcomes tout ON tout.execution_id = tex.execution_id;
+            """, [feature_schema_version, feature_schema_version] * 3)
+            row = cursor.fetchone()
+            cursor.execute("""
+                SELECT feature_schema_version, COUNT(*)
+                FROM ai_staffing.task_assignment_snapshots
+                GROUP BY feature_schema_version
+                ORDER BY feature_schema_version;
+            """)
+            schemas = {str(version or 'unspecified'): int(count) for version, count in cursor.fetchall()}
+            cursor.execute("""
+                WITH example_rows AS (
+                    SELECT
+                        tex.execution_id,
+                        (tout.accepted IS NOT NULL AND tout.critical_defects IS NOT NULL
+                         AND (tout.outcome_labels->>'target_success' IS NULL
+                              OR tout.outcome_labels->>'target_success' IN ('true', 'false'))) AS target_ok,
+                        tas.criterion_k IS NOT NULL AS k_ok,
+                        (%s::text IS NULL OR tas.feature_schema_version = %s::text) AS schema_ok,
+                        (COALESCE(tex.completed_at, tout.assessed_at) IS NOT NULL
+                         AND tas.captured_at <= COALESCE(tex.completed_at, tout.assessed_at)) AS time_ok
+                    FROM ai_staffing.task_assignment_snapshots tas
+                    JOIN ai_staffing.task_assignments ta ON ta.assignment_id = tas.assignment_id
+                    JOIN ai_staffing.task_executions tex ON (
+                        (tex.assignment_id IS NOT NULL AND tex.assignment_id = ta.assignment_id)
+                        OR (tex.task_id = ta.task_id AND tex.employee_id = ta.employee_id)
+                    )
+                    JOIN ai_staffing.task_outcomes tout ON tout.execution_id = tex.execution_id
+                    WHERE tout.data_quality_status = 'valid'
+                      AND COALESCE(tout.outcome_labels->>'synthetic', 'false') <> 'true'
+                      AND COALESCE(tout.assessed_by, '') <> 'synthetic_backfill'
+                ), per_execution AS (
+                    SELECT execution_id,
+                           BOOL_OR(target_ok) AS has_target,
+                           BOOL_OR(target_ok AND k_ok) AS has_target_and_k,
+                           BOOL_OR(target_ok AND k_ok AND schema_ok) AS has_target_k_and_schema,
+                           BOOL_OR(target_ok AND k_ok AND schema_ok AND time_ok) AS eligible
+                    FROM example_rows
+                    GROUP BY execution_id
+                )
+                SELECT
+                    COUNT(*) FILTER (WHERE NOT has_target),
+                    COUNT(*) FILTER (WHERE has_target AND NOT has_target_and_k),
+                    COUNT(*) FILTER (WHERE has_target_and_k AND NOT has_target_k_and_schema),
+                    COUNT(*) FILTER (WHERE has_target_k_and_schema AND NOT eligible)
+                FROM per_execution;
+            """, [feature_schema_version, feature_schema_version])
+            exclusion_row = cursor.fetchone()
+
+        (total, assigned, executed, outcomes, valid, real, eligible, positive, negative,
+         assignment_rows, outcome_rows, stored_examples, stored_unique_examples) = (
+            int(value or 0) for value in row
+        )
+        excluded_detail = {
+            'missing_target': int(exclusion_row[0] or 0),
+            'missing_k': int(exclusion_row[1] or 0),
+            'schema_mismatch': int(exclusion_row[2] or 0),
+            'snapshot_after_outcome': int(exclusion_row[3] or 0),
+        }
+        reasons = []
+        if total == 0:
+            reasons.append('В базе нет снимков назначений.')
+        if assignment_rows and assigned == 0:
+            reasons.append(f'В таблице есть назначения ({assignment_rows}), но ни одно не связано со снимком.')
+        if outcome_rows and outcomes == 0:
+            reasons.append(f'В таблице есть исходы ({outcome_rows}), но ни один не связан со снимком назначения через выполнение.')
+        if assignment_rows and assigned == 0:
+            reasons.append(f'В таблице есть назначения ({assignment_rows}), но ни одно не связано со снимком.')
+        if outcome_rows and outcomes == 0:
+            reasons.append(f'В таблице есть исходы ({outcome_rows}), но ни один не связан со снимком назначения через выполнение.')
+        if total > assigned:
+            reasons.append(f'Без связанного назначения: {total - assigned}.')
+        if assigned > executed:
+            reasons.append(f'Без связанного выполнения: {assigned - executed}.')
+        if executed > outcomes:
+            reasons.append(f'Без связанного исхода: {executed - outcomes}.')
+        if outcomes > valid:
+            reasons.append(f'Исходы с качеством, отличным от valid: {outcomes - valid}.')
+        if outcomes > real:
+            reasons.append(f'Синтетические/восстановленные исходы: {outcomes - real}.')
+        return {
+            'feature_schema_version': feature_schema_version,
+            'snapshots': total,
+            'assignment_rows': assignment_rows,
+            'with_assignment': assigned,
+            'with_execution': executed,
+            'outcome_rows': outcome_rows,
+            'with_outcome': outcomes,
+            'valid_quality': valid,
+            'non_synthetic': real,
+            'eligible_examples': eligible,
+            'class_distribution': {'success': positive, 'not_success': negative},
+            'stored_training_examples': stored_examples,
+            'stored_unique_examples': stored_unique_examples,
+            'by_feature_schema_version': schemas,
+            'excluded_reasons': reasons,
+            'excluded_detail': excluded_detail,
+        }
 
     @classmethod
     def fetch_training_data(cls, feature_schema_version: Optional[str] = None) -> Tuple[np.ndarray, np.ndarray, int]:
@@ -276,7 +535,6 @@ class StaffingMLTrainer:
              model_coefficients, model_metrics.
           6. При auto_activate=True и gate_passed — активация через set_model_status.
         """
-        import importlib.util
         from sklearn.calibration import CalibratedClassifierCV
         from sklearn.metrics import confusion_matrix
         from sklearn.model_selection import cross_val_predict
@@ -300,6 +558,29 @@ class StaffingMLTrainer:
                 f"требуется минимум 10. Запустите сидирование истории задач."
             )
 
+        existing_version = cls.find_identical_training_version(
+            X=X,
+            y=y,
+            meta_rows=meta_rows,
+            algorithm=algorithm,
+            class_weight=class_weight,
+            calibrate=calibrate,
+            feature_schema_version=feature_schema_version,
+        )
+        if existing_version:
+            return {
+                "status": "skipped",
+                "reason": "unchanged_training_data",
+                "message": "Такая версия уже обучена на тех же примерах с теми же настройками.",
+                "model_version_id": existing_version["model_version_id"],
+                "version_label": existing_version["version_label"],
+                "sample_size": existing_version["sample_size"],
+                "algorithm": algorithm,
+                "model_status": existing_version.get("model_status"),
+                "metrics": existing_version.get("metrics", {}),
+                "is_active": existing_version.get("model_status") == "active",
+            }
+
         # Проверка баланса классов
         unique_classes, class_counts = np.unique(y, return_counts=True)
         if len(unique_classes) < 2:
@@ -321,29 +602,23 @@ class StaffingMLTrainer:
 
         def _make_base_estimator():
             if algorithm == "catboost":
-                if importlib.util.find_spec("catboost") is not None:
+                try:
                     from catboost import CatBoostClassifier
-                    return (
-                        CatBoostClassifier(
-                            iterations=120,
-                            depth=4,
-                            learning_rate=0.06,
-                            auto_class_weights="Balanced" if class_weight == "balanced" else None,
-                            random_seed=42,
-                            verbose=0,
-                        ),
-                        "catboost",
-                    )
-                from sklearn.ensemble import HistGradientBoostingClassifier
+                except ImportError as exc:
+                    raise ValueError(
+                        "Выбран CatBoost, но пакет catboost недоступен в backend. "
+                        "Пересоберите backend/celery образы с зависимостями из requirements.txt."
+                    ) from exc
                 return (
-                    HistGradientBoostingClassifier(
-                        max_iter=100,
-                        max_depth=4,
+                    CatBoostClassifier(
+                        iterations=120,
+                        depth=4,
                         learning_rate=0.06,
-                        class_weight=class_weight,
-                        random_state=42,
+                        auto_class_weights="Balanced" if class_weight == "balanced" else None,
+                        random_seed=42,
+                        verbose=0,
                     ),
-                    "hist_gradient_boosting",
+                    "catboost",
                 )
             return (
                 LogisticRegression(C=1.0, solver='lbfgs', max_iter=500, class_weight=class_weight),
@@ -410,6 +685,7 @@ class StaffingMLTrainer:
         rec = float(recall_score(y_test, y_pred, zero_division=0))
         f1 = float(f1_score(y_test, y_pred, zero_division=0))
         ece = compute_calibration_ece(y_test, y_prob)
+        test_class_counts = np.bincount(y_test.astype(int), minlength=2)
 
         vif_scores = compute_vif(X, cls.CRITERIA_CODES)
         high_vif = [k for k, v in vif_scores.items() if v is not None and v >= 5.0]
@@ -421,14 +697,35 @@ class StaffingMLTrainer:
         drifted_features = [k for k, v in psi_scores.items() if v is not None and v >= 0.2]
 
         time_holdout_metrics: Dict[str, Optional[float]] = {}
+        time_holdout_class_distribution: Dict[int, int] = {}
+        time_holdout_predicted_distribution: Dict[int, int] = {}
         if split_pt >= 6 and (len(X) - split_pt) >= 3:
             yt_tr, yt_te = y[:split_pt], y[split_pt:]
             if len(np.unique(yt_tr)) >= 2:
-                clf_th = LogisticRegression(C=1.0, solver='lbfgs', max_iter=500, class_weight=class_weight)
-                clf_th.fit(X[:split_pt], yt_tr)
-                pth = clf_th.predict_proba(X[split_pt:])[:, 1]
-                ypth = clf_th.predict(X[split_pt:])
+                clf_th, _ = _make_base_estimator()
+                th_weights = (
+                    cls._compute_ips_weights(meta_rows[:split_pt])
+                    if use_ips_weights and len(meta_rows) == len(y)
+                    else None
+                )
+                th_min_class = int(np.min(np.unique(yt_tr, return_counts=True)[1]))
+                th_eval_clf = clf_th
+                if calibrate and th_min_class >= 3:
+                    th_cal_est, _ = _make_base_estimator()
+                    th_eval_clf = CalibratedClassifierCV(th_cal_est, method='sigmoid', cv=3)
+                if th_weights is not None:
+                    th_eval_clf.fit(X[:split_pt], yt_tr, sample_weight=th_weights)
+                else:
+                    th_eval_clf.fit(X[:split_pt], yt_tr)
+                pth = th_eval_clf.predict_proba(X[split_pt:])[:, 1]
+                ypth = (pth >= 0.5).astype(int)
                 th_auc = float(roc_auc_score(yt_te, pth)) if len(np.unique(yt_te)) > 1 else None
+                time_holdout_class_distribution = {
+                    int(k): int(v) for k, v in zip(*np.unique(yt_te, return_counts=True))
+                }
+                time_holdout_predicted_distribution = {
+                    int(k): int(v) for k, v in zip(*np.unique(ypth, return_counts=True))
+                }
                 time_holdout_metrics = {
                     "roc_auc": round(th_auc, 4) if th_auc is not None else None,
                     "brier_score": round(float(brier_score_loss(yt_te, pth)), 4),
@@ -444,19 +741,29 @@ class StaffingMLTrainer:
             "threshold": selected_threshold,
             "confusion_matrix": cm,
             "class_distribution": {int(k): int(v) for k, v in zip(unique_classes, class_counts)},
+            "test_class_distribution": {0: int(test_class_counts[0]), 1: int(test_class_counts[1])},
+            "predicted_class_distribution": {int(k): int(v) for k, v in zip(*np.unique(y_pred, return_counts=True))},
             "vif": vif_scores,
             "high_vif_features": high_vif,
             "psi": psi_scores,
             "drifted_features": drifted_features,
+            "time_holdout_algorithm": effective_algo,
+            "time_holdout_threshold": 0.5,
+            "time_holdout_class_distribution": time_holdout_class_distribution,
+            "time_holdout_predicted_class_distribution": time_holdout_predicted_distribution,
             "time_holdout": time_holdout_metrics or None,
         }
 
         single_class_warning = None
         if len(np.unique(y_pred)) < 2:
+            if class_weight == "balanced":
+                balance_advice = "Балансировка классов уже включена; проверьте порог решения, признаки и качество/размер выборки."
+            else:
+                balance_advice = "Для следующего запуска включите class_weight='balanced' и пополните выборку."
             single_class_warning = (
                 f"Модель предсказывает один класс на тесте (класс={int(y_pred[0])}, "
                 f"recall={rec:.2f}, precision={prec:.2f}, accuracy={acc:.2f}). "
-                "Рекомендуется class_weight='balanced' и пополнение сбалансированной выборки."
+                f"{balance_advice}"
             )
 
         # Извлечение весов (для LogReg — коэффициенты; для бустинга — нормированная важность признаков)
@@ -516,12 +823,39 @@ class StaffingMLTrainer:
         auc_diff = (auc - baseline_auc) if (auc is not None and baseline_auc is not None) else None
         brier_diff = (baseline_brier - brier) if baseline_brier is not None else None
         # Не пропускаем модель, если ROC-AUC невозможно честно вычислить (один класс в тесте).
-        effective_auc = auc if auc is not None else 0.0
-        gate_passed = bool(
-            auc is not None
-            and effective_auc >= 0.55
-            and (auc_diff is None or auc_diff >= -0.05)
-        )
+        gate_reasons: List[str] = []
+        if auc is None:
+            gate_reasons.append("ROC-AUC нельзя вычислить: тестовая выборка содержит только один истинный класс.")
+        elif auc < 0.55:
+            gate_reasons.append(f"ROC-AUC ниже минимального порога 0.55 (получено {auc:.4f}).")
+        if int(np.min(test_class_counts)) < 2:
+            gate_reasons.append("В тестовой выборке недостаточно примеров одного из классов: требуется минимум 2 каждого класса.")
+        if len(np.unique(y_pred)) < 2:
+            gate_reasons.append("Модель предсказывает только один класс на тестовой выборке.")
+        if auc_diff is not None and auc_diff < -0.05:
+            gate_reasons.append(f"ROC-AUC хуже активной базовой модели более чем на 0.05 (разница {auc_diff:.4f}).")
+        if cv_auc_mean is not None and cv_auc_mean < 0.50:
+            gate_reasons.append(f"Средний ROC-AUC кросс-валидации ниже случайного уровня (получено {cv_auc_mean:.4f}).")
+        if sample_size >= 20:
+            if not time_holdout_metrics:
+                gate_reasons.append("Не удалось рассчитать временную проверку на более позднем периоде.")
+            else:
+                th_auc = time_holdout_metrics.get("roc_auc")
+                th_ece = time_holdout_metrics.get("calibration_ece")
+                if th_auc is None:
+                    gate_reasons.append("В более позднем периоде отсутствуют оба класса, поэтому time holdout нельзя оценить по ROC-AUC.")
+                elif th_auc < 0.55:
+                    gate_reasons.append(f"Time holdout ROC-AUC ниже минимального порога 0.55 (получено {th_auc:.4f}).")
+                if len(time_holdout_predicted_distribution) < 2:
+                    gate_reasons.append("На более позднем периоде модель предсказывает только один класс.")
+                if th_ece is not None and th_ece > 0.20:
+                    gate_reasons.append(f"Time holdout ECE выше допустимого порога 0.20 (получено {th_ece:.4f}).")
+        if effective_algo == "catboost":
+            gate_reasons.append(
+                "CatBoost обучен как кандидат, но production-подбор пока не загружает его артефакт; активация небезопасна."
+            )
+        gate_passed = not gate_reasons
+        data_quality_report["evaluation_gate_reasons"] = gate_reasons
         if auc_diff is None:
             comparison_result = 'equivalent'
         elif auc_diff > 0.01:
@@ -560,6 +894,7 @@ class StaffingMLTrainer:
                     "threshold": selected_threshold,
                     "feature_schema_version": feature_schema_version,
                     "cv_auc_mean": round(cv_auc_mean, 4) if cv_auc_mean is not None else None,
+                    "gate_reasons": gate_reasons,
                 }),
                 json.dumps(data_quality_report, ensure_ascii=False),
                 actor
@@ -634,6 +969,7 @@ class StaffingMLTrainer:
                     "threshold": selected_threshold,
                     "feature_means": feature_means,
                     "cv_roc_auc_mean": round(cv_auc_mean, 4) if cv_auc_mean is not None else None,
+                    "gate_reasons": gate_reasons,
                 }),
                 actor,
                 f"Статистическая модель на базе {sample_size} завершенных задач. Gate: {'Passed' if gate_passed else 'Blocked'}"
@@ -724,6 +1060,7 @@ class StaffingMLTrainer:
             "sample_size": sample_size,
             "gate_passed": gate_passed,
             "gate_status": "passed" if gate_passed else "blocked",
+            "gate_reasons": gate_reasons,
             "comparison_result": comparison_result,
             "baseline_version": baseline_version_label,
             "class_weight": class_weight,
@@ -758,6 +1095,7 @@ class StaffingMLTrainer:
                 SELECT
                     mv.model_version_id,
                     mv.version_label,
+                    mv.model_name,
                     mv.model_type,
                     mv.algorithm,
                     mv.model_status,
@@ -784,23 +1122,25 @@ class StaffingMLTrainer:
                 coeffs_by_id.setdefault(str(vid), {})[code] = round(float(val), 4)
 
             cursor.execute("""
-                SELECT model_version_id, metric_name, metric_value
+                SELECT model_version_id, metric_name, metric_value, dataset_type
                 FROM ai_staffing.model_metrics
                 WHERE model_version_id = ANY(%s::uuid[]);
             """, [version_ids])
-            for vid, name, val in cursor.fetchall():
-                metrics_by_id.setdefault(str(vid), {})[name] = round(float(val), 4)
+            for vid, name, val, dataset_type in cursor.fetchall():
+                metric_key = name if dataset_type == 'test' else f"{dataset_type}_{name}"
+                metrics_by_id.setdefault(str(vid), {})[metric_key] = round(float(val), 4)
 
             return [
                 {
                     "model_version_id": str(row[0]),
                     "version_label": row[1],
-                    "model_type": row[2],
-                    "algorithm": row[3],
-                    "model_status": row[4],
-                    "sample_size": row[5],
-                    "trained_at": row[6].isoformat() if row[6] else None,
-                    "activated_at": row[7].isoformat() if row[7] else None,
+                    "model_name": row[2],
+                    "model_type": row[3],
+                    "algorithm": row[4],
+                    "model_status": row[5],
+                    "sample_size": row[6],
+                    "trained_at": row[7].isoformat() if row[7] else None,
+                    "activated_at": row[8].isoformat() if row[8] else None,
                     "coefficients": coeffs_by_id.get(str(row[0]), {}),
                     "metrics": metrics_by_id.get(str(row[0]), {}),
                 }
@@ -819,10 +1159,11 @@ class StaffingMLTrainer:
     @classmethod
     def pending_examples_count(cls) -> int:
         """
-        Число task_outcomes, у которых assessed_at позже training_finished_at
+        Число пригодных снимков/исходов, у которых assessed_at позже training_finished_at
         последнего успешного прогона (model_name='staffing_recommendation_model',
         model_status IN ('active', 'approved')). Если прогонов нет — считать все исходы.
         """
+        training_finished_at = None
         with connection.cursor() as cursor:
             cursor.execute("""
                 SELECT mtr.training_finished_at
@@ -834,18 +1175,17 @@ class StaffingMLTrainer:
                 LIMIT 1;
             """)
             row = cursor.fetchone()
-            if row and row[0]:
-                cursor.execute("""
-                    SELECT COUNT(*)
-                    FROM ai_staffing.task_outcomes
-                    WHERE assessed_at > %s;
-                """, [row[0]])
-            else:
-                cursor.execute("""
-                    SELECT COUNT(*)
-                    FROM ai_staffing.task_outcomes;
-                """)
-            return int(cursor.fetchone()[0])
+            training_finished_at = row[0] if row else None
+        schema_version = cls.default_schema_version()
+        _X, _y, _size, metadata = cls.fetch_training_data_with_meta(
+            feature_schema_version=schema_version,
+        )
+        if training_finished_at is None:
+            return len(metadata)
+        return sum(
+            1 for item in metadata
+            if item.get("outcome_assessed_at") and item["outcome_assessed_at"] > training_finished_at
+        )
 
     @classmethod
     def is_ready_to_train(cls, min_new: Optional[int] = None, min_total: int = 10) -> Tuple[bool, Dict[str, Any]]:
@@ -975,6 +1315,8 @@ class StaffingMLTrainer:
             ):
                 cursor.execute(f"SELECT COUNT(*) FROM ai_staffing.{tbl};")
                 counts[tbl] = int(cursor.fetchone()[0])
+            cursor.execute("SELECT COUNT(DISTINCT execution_id) FROM ai_staffing.model_training_examples;")
+            counts["unique_training_examples"] = int(cursor.fetchone()[0])
 
             # Распределение назначений по сотрудникам (контроль петли обратной связи)
             cursor.execute("""

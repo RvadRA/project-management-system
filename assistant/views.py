@@ -82,11 +82,22 @@ class StatusView(AIView):
         data = {
             'chat_available': any(p['chat'] and p.get('available') for p in providers),
             'transcribe_available': any(p['available'] for p in transcribe_providers),
+            'chat_model': settings.OLLAMA_CHAT_MODEL,
+            'embed_model': settings.OLLAMA_EMBED_MODEL,
             'default_transcribe_provider': router.DEFAULT_TRANSCRIBE_PROVIDER,
             'transcribe_providers': transcribe_providers,
             'max_record_seconds': MAX_RECORD_SECONDS,
             'max_audio_mb': settings.MAX_AUDIO_MB,
         }
+        # Compatibility aliases consumed by the staffing registry and older clients.
+        data['available'] = data['chat_available']
+        data['ollama_available'] = data['chat_available']
+        ollama_provider = next((p for p in providers if p['name'].startswith('ollama:')), None)
+        installed_models = set(ollama_provider.get('installed_models', [])) if ollama_provider else set()
+        data['embedding_available'] = bool(
+            settings.OLLAMA_EMBED_MODEL in installed_models
+            or f'{settings.OLLAMA_EMBED_MODEL}:latest' in installed_models
+        )
         if not data['transcribe_available']:
             speech_provider = next(
                 (provider for provider in providers if provider['name'] == 'faster-whisper'),
