@@ -723,6 +723,14 @@ class LocalAIRecommendationTests(ScoringTestCase):
 class RealOllamaIntegrationTests(ScoringTestCase):
     @classmethod
     def setUpClass(cls):
+        # Режимы проверки Ollama:
+        #   OLLAMA_TEST_MODE=mock   (CI/unit по умолчанию — реальные LLM-тесты явно пропускаются)
+        #   OLLAMA_TEST_MODE=local  (локальная Ollama на ПК разработчика)
+        #   OLLAMA_TEST_MODE=server (удалённая Ollama по OLLAMA_BASE_URL)
+        import os
+        mode = (os.environ.get('OLLAMA_TEST_MODE') or '').strip().lower()
+        if mode == 'mock':
+            raise SkipTest('Skipped real Ollama integration test (OLLAMA_TEST_MODE=mock).')
         # Проверяем доступность Ollama ДО super().setUpClass(), иначе SkipTest
         # после открытия транзакции TestCase в Django 6 оставляет соединение закрытым.
         try:
@@ -732,10 +740,10 @@ class RealOllamaIntegrationTests(ScoringTestCase):
             response.raise_for_status()
             installed = {item.get('name') for item in response.json().get('models', [])}
         except Exception as exc:
-            raise SkipTest(f'Ollama is unavailable: {exc}') from exc
+            raise SkipTest(f'Ollama is unavailable (mode={mode or "auto"}): {exc}') from exc
         missing = {settings.OLLAMA_CHAT_MODEL, settings.OLLAMA_EMBED_MODEL} - installed
         if missing:
-            raise SkipTest(f'Ollama models are missing: {", ".join(sorted(missing))}')
+            raise SkipTest(f'Ollama models are missing (mode={mode or "auto"}): {", ".join(sorted(missing))}')
         super().setUpClass()
 
     def test_real_models_extract_embed_and_explain(self):

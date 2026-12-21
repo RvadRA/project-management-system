@@ -59,3 +59,31 @@ def auto_retrain_staffing():
                     cursor.execute("SELECT pg_advisory_unlock(hashtext('staffing_auto_retrain'));")
             except Exception as unlock_err:
                 logger.error("Failed to release advisory lock: %s", unlock_err)
+
+
+@shared_task(bind=True, name='matching.tasks.run_matching_experiment_task')
+def run_matching_experiment_task(
+    self,
+    job_id: str,
+    run_id: str,
+    methods: list,
+    seed: int = 42,
+    limit: int = 15,
+    embedding_provider: str = 'ollama',
+    llm_model: str = 'qwen3:4b',
+    llm_timeout: int = 120,
+):
+    """Выполняет научный эксперимент AI Staffing в Celery worker с реальной отменой."""
+    from .experiments_api import execute_experiment_job
+
+    return execute_experiment_job(
+        job_id=job_id,
+        run_id=run_id,
+        methods=methods,
+        seed=seed,
+        limit=limit,
+        embedding_provider=embedding_provider,
+        llm_model=llm_model,
+        llm_timeout=llm_timeout,
+        executor='celery',
+    )

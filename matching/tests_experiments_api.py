@@ -49,3 +49,70 @@ class ExperimentsApiTests(TestCase):
         self.client.force_authenticate(user=emp)
         res = self.client.post('/api/matching/experiments/run/', {'methods': ['rule']}, format='json')
         self.assertEqual(res.status_code, 403)
+
+    def test_runner_cancellation_before_start_saves_cancelled_status(self):
+        import tempfile
+        from matching.experiments.io import load_dataset
+        from matching.experiments.runner import run_experiment
+        from matching.experiments_api import _build_run_record
+
+        dataset_dir = Path(__file__).resolve().parent / 'experiments' / 'fixtures' / 'synthetic_v2_seed42'
+        ds = load_dataset(dataset_dir)
+        with tempfile.TemporaryDirectory() as tmp:
+            res = run_experiment(
+                dataset=ds,
+                dataset_dir=dataset_dir,
+                methods=['rule', 'popularity'],
+                seed=42,
+                limit=3,
+                output_root=Path(tmp),
+                run_id='test_cancel_before',
+                should_cancel=lambda: True,
+            )
+            self.assertTrue(res['cancelled'])
+            self.assertEqual(res['status'], 'cancelled')
+            self.assertEqual(res['rows'], 0)
+            self.assertGreaterEqual(res['duration_seconds'], 0.0)
+            rec = _build_run_record(Path(tmp) / 'test_cancel_before')
+            self.assertEqual(rec['status'], 'cancelled')
+
+    def test_runner_cancellation_mid_run_saves_partial_results_and_duration(self):
+        import tempfile
+        from matching.experiments.io import load_dataset
+        from matching.experiments.runner import run_experiment
+        from matching.experiments_api import _build_run_record
+
+        dataset_dir = Path(__file__).resolve().parent / 'experiments' / 'fixtures' / 'synthetic_v2_seed42'
+        ds = load_dataset(dataset_dir)
+        calls = {'n': 0}
+
+        def _cancel_after_two():
+            calls['n'] += 1
+            return calls['n'] > 3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            res = run_experiment(
+                dataset=ds,
+                dataset_dir=dataset_dir,
+                methods=['rule', 'popularity'],
+                seed=42,
+                limit=3,
+                output_root=Path(tmp),
+                run_id='test_cancel_mid',
+                should_cancel=_cancel_after_two,
+            )
+            self.assertTrue(res['cancelled'])
+            self.assertEqual(res['status'], 'cancelled')
+            self.assertGreater(res['rows'], 0)
+            self.assertLess(res['rows'], res['expected_rows'])
+            self.assertIsNotNone(res['started_at_utc'])
+            self.assertIsNotNone(res['finished_at_utc'])
+            self.assertGreaterEqual(res['duration_seconds'], 0.0)
+            rec = _build_run_record(Path(tmp) / 'test_cancel_mid')
+            self.assertEqual(rec['status'], 'cancelled')
+            self.assertTrue(rec['partial'])
+            self.assertEqual(rec['duration_seconds'], res['duration_seconds'])
+
+    def test_celery_experiment_task_is_registered(self):
+        from matching.tasks import run_matching_experiment_task
+        self.assertEqual(run_matching_experiment_task.name, 'matching.tasks.run_matching_experiment_task')

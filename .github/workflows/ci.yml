@@ -43,6 +43,7 @@ jobs:
       DB_PORT: "5432"
       STT_ENABLED: "False"
       TINYASR_ENABLED: "False"
+      OLLAMA_TEST_MODE: "mock"
 
     steps:
       - name: Checkout repository

@@ -228,6 +228,162 @@ def _compute_scientific_summary(summary_rows: List[Dict[str, Any]]) -> Dict[str,
     }
 
 
+def _parse_iso_dt(value: Any) -> Optional[datetime.datetime]:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def _log_system_event(event_type: str, run_id: str, payload: Dict[str, Any]) -> None:
+    """Mirror experiment lifecycle event to PostgreSQL ai_staffing.system_events if available."""
+    try:
+        from django.db import connection, transaction
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO ai_staffing.system_events (
+                        event_type, event_source, severity, entity_type, payload
+                    ) VALUES (%s, %s, %s, %s, %s::jsonb);
+                    """,
+                    [
+                        event_type,
+                        "experiments_api",
+                        "info",
+                        "experiment_run",
+                        json.dumps({"run_id": run_id, **payload}, ensure_ascii=False),
+                    ],
+                )
+    except Exception:
+        pass
+
+
+def _is_job_cancel_requested(job_id: str, run_id: str) -> bool:
+    ev = _ACTIVE_CANCEL_FLAGS.get(run_id)
+    if ev is not None and ev.is_set():
+        return True
+    jobs = _load_jobs()
+    job = jobs.get(job_id) or {}
+    return bool(job.get("cancel_requested")) or job.get("status") == "cancelling"
+
+
+def _celery_broker_reachable() -> bool:
+    broker_url = getattr(settings, "CELERY_BROKER_URL", "") or ""
+    if not broker_url or broker_url.startswith("memory://"):
+        return False
+    try:
+        import socket
+        from urllib.parse import urlparse
+        parsed = urlparse(broker_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 6379
+        with socket.create_connection((host, port), timeout=0.5):
+            return True
+    except Exception:
+        return False
+
+
+def execute_experiment_job(
+    job_id: str,
+    run_id: str,
+    methods: List[str],
+    seed: int = 42,
+    limit: int = 15,
+    embedding_provider: str = "ollama",
+    llm_model: str = "qwen3:4b",
+    llm_timeout: int = 120,
+    executor: str = "thread",
+    cancel_event: Optional[threading.Event] = None,
+) -> Dict[str, Any]:
+    """Run an experiment with persistent lifecycle timestamps and real cancellation."""
+    started_dt = datetime.datetime.now(datetime.timezone.utc)
+    started_iso = started_dt.isoformat()
+    with _JOBS_LOCK:
+        jobs = _load_jobs()
+        if job_id in jobs:
+            if jobs[job_id].get("cancel_requested"):
+                jobs[job_id]["status"] = "cancelled"
+                jobs[job_id]["started_at"] = started_iso
+                jobs[job_id]["finished_at"] = started_iso
+                jobs[job_id]["duration_seconds"] = 0.0
+                _save_jobs(jobs)
+                _log_system_event("experiment_cancelled", run_id, {"job_id": job_id, "stage": "before_start"})
+                return {"run_id": run_id, "status": "cancelled", "duration_seconds": 0.0, "rows": 0}
+            jobs[job_id]["status"] = "running"
+            jobs[job_id]["executor"] = executor
+            jobs[job_id]["started_at"] = started_iso
+            _save_jobs(jobs)
+    _log_system_event("experiment_started", run_id, {"job_id": job_id, "executor": executor, "methods": methods})
+
+    def _should_cancel() -> bool:
+        if cancel_event is not None and cancel_event.is_set():
+            return True
+        return _is_job_cancel_requested(job_id, run_id)
+
+    try:
+        from matching.experiments.io import load_dataset
+        from matching.experiments.runner import run_experiment
+        dataset_dir = Path(settings.BASE_DIR) / "matching" / "experiments" / "fixtures" / "synthetic_v2_seed42"
+        ds = load_dataset(dataset_dir)
+        result = run_experiment(
+            dataset=ds,
+            dataset_dir=dataset_dir,
+            methods=methods,
+            seed=seed,
+            limit=limit,
+            output_root=RESULTS_ROOT,
+            run_id=run_id,
+            embedding_provider=embedding_provider,
+            llm_model=llm_model,
+            llm_timeout=llm_timeout,
+            should_cancel=_should_cancel,
+        )
+        finished_iso = str(result.get("finished_at_utc") or datetime.datetime.now(datetime.timezone.utc).isoformat())
+        duration_sec = float(result.get("duration_seconds") or 0.0)
+        final_status = "cancelled" if result.get("cancelled") else "completed"
+        with _JOBS_LOCK:
+            jobs = _load_jobs()
+            if job_id in jobs:
+                jobs[job_id]["status"] = final_status
+                jobs[job_id]["finished_at"] = finished_iso
+                jobs[job_id]["duration_seconds"] = duration_sec
+                jobs[job_id]["completed_rows"] = result.get("rows", 0)
+                jobs[job_id]["expected_rows"] = result.get("expected_rows", 0)
+                _save_jobs(jobs)
+        _log_system_event(
+            f"experiment_{final_status}",
+            run_id,
+            {"job_id": job_id, "duration_seconds": duration_sec, "rows": result.get("rows", 0)},
+        )
+        return result
+    except Exception as exc:
+        finished_dt = datetime.datetime.now(datetime.timezone.utc)
+        duration_sec = round(max(0.0, (finished_dt - started_dt).total_seconds()), 3)
+        final_status = "cancelled" if _should_cancel() else "failed"
+        with _JOBS_LOCK:
+            jobs = _load_jobs()
+            if job_id in jobs:
+                jobs[job_id]["status"] = final_status
+                jobs[job_id]["error"] = str(exc)
+                jobs[job_id]["finished_at"] = finished_dt.isoformat()
+                jobs[job_id]["duration_seconds"] = duration_sec
+                _save_jobs(jobs)
+        _log_system_event(
+            f"experiment_{final_status}",
+            run_id,
+            {"job_id": job_id, "error": str(exc), "duration_seconds": duration_sec},
+        )
+        raise
+    finally:
+        _ACTIVE_CANCEL_FLAGS.pop(run_id, None)
+
+
 def _build_run_record(run_dir: Path) -> Dict[str, Any]:
     run_id = run_dir.name
     config = _read_json(run_dir / "run_config.json") or {}
@@ -236,20 +392,37 @@ def _build_run_record(run_dir: Path) -> Dict[str, Any]:
     metrics = _read_json(run_dir / "metrics.json") or {}
 
     total_errors = sum(int(r.get("errors") or 0) for r in summary)
-    if not summary:
+    config_status = str(config.get("status") or "").lower()
+    if config_status == "cancelled" or config.get("cancelled") is True:
+        rec_status = "cancelled"
+    elif config_status == "failed":
+        rec_status = "failed"
+    elif not summary:
         rec_status = "failed"
     elif total_errors > 0 and all((r.get("tasks") or 0) == (r.get("errors") or 0) for r in summary):
         rec_status = "failed"
     else:
         rec_status = "completed"
 
+    started_at = config.get("started_at_utc") or config.get("created_at_utc")
+    finished_at = config.get("finished_at_utc") or config.get("created_at_utc")
+    duration_seconds = config.get("duration_seconds")
+    if not isinstance(duration_seconds, (int, float)):
+        s_dt = _parse_iso_dt(started_at)
+        f_dt = _parse_iso_dt(finished_at)
+        if s_dt and f_dt and f_dt >= s_dt:
+            duration_seconds = round((f_dt - s_dt).total_seconds(), 3)
+        else:
+            duration_seconds = None
+
     sci = _compute_scientific_summary(summary)
     best_ndcg = sci["best_by_metric"].get("ndcg3")
-    key_result = (
-        f"Лучший NDCG@3: {best_ndcg['value']:.3f} ({best_ndcg['method']})"
-        if best_ndcg
-        else "Нет метрик"
-    )
+    if rec_status == "cancelled":
+        key_result = f"Отменён ({config.get('completed_task_method_rows', 0)}/{config.get('expected_task_method_rows', '?')} записей)"
+    elif best_ndcg:
+        key_result = f"Лучший NDCG@3: {best_ndcg['value']:.3f} ({best_ndcg['method']})"
+    else:
+        key_result = "Нет метрик"
 
     methods = config.get("methods") or [r.get("method") for r in summary if r.get("method")]
     return {
@@ -268,9 +441,13 @@ def _build_run_record(run_dir: Path) -> Dict[str, Any]:
         "task_count": config.get("task_count"),
         "employee_count": config.get("employee_count"),
         "status": rec_status,
-        "started_at": config.get("created_at_utc"),
-        "finished_at": config.get("created_at_utc"),
-        "duration_ms": round(sum(float(r.get("latency_p50_ms") or 0) * float(r.get("tasks") or 0) for r in summary), 1),
+        "partial": bool(config.get("partial", False)),
+        "completed_rows": config.get("completed_task_method_rows"),
+        "expected_rows": config.get("expected_task_method_rows"),
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "duration_seconds": duration_seconds,
+        "duration_ms": round(duration_seconds * 1000, 1) if isinstance(duration_seconds, (int, float)) else None,
         "error_count": len(errors) if isinstance(errors, list) else total_errors,
         "key_result": key_result,
         "summary": summary,
@@ -419,45 +596,39 @@ class ExperimentsViewSet(viewsets.ViewSet):
                 return Response({"error": f"Эксперимент {run_id} уже выполняется."}, status=status.HTTP_409_CONFLICT)
             job_id = uuid.uuid4().hex
             now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            use_celery = _celery_broker_reachable()
             jobs[job_id] = {
                 "job_id": job_id,
                 "run_id": run_id,
                 "status": "queued",
+                "executor": "celery" if use_celery else "thread",
+                "cancel_requested": False,
+                "celery_task_id": None,
                 "methods": methods,
                 "seed": seed,
                 "limit": limit,
                 "embedding_provider": embedding_provider,
                 "llm_model": llm_model,
                 "dataset": "synthetic_v2_seed42",
-                "started_at": now_iso,
+                "queued_at": now_iso,
+                "started_at": None,
                 "finished_at": None,
+                "duration_seconds": None,
                 "error": None,
             }
             _save_jobs(jobs)
             cancel_event = threading.Event()
             _ACTIVE_CANCEL_FLAGS[run_id] = cancel_event
 
-        def _worker():
-            with _JOBS_LOCK:
-                j = _load_jobs()
-                if job_id in j:
-                    j[job_id]["status"] = "running"
-                    _save_jobs(j)
+        if use_celery:
             try:
-                from matching.experiments.io import load_dataset
-                from matching.experiments.runner import run_experiment
-                dataset_dir = Path(settings.BASE_DIR) / "matching" / "experiments" / "fixtures" / "synthetic_v2_seed42"
-                if cancel_event.is_set():
-                    raise RuntimeError("Эксперимент отменён пользователем.")
-                ds = load_dataset(dataset_dir)
-                run_experiment(
-                    dataset=ds,
-                    dataset_dir=dataset_dir,
+                from matching.tasks import run_matching_experiment_task
+                async_res = run_matching_experiment_task.delay(
+                    job_id=job_id,
+                    run_id=run_id,
                     methods=methods,
                     seed=seed,
                     limit=limit,
-                    output_root=RESULTS_ROOT,
-                    run_id=run_id,
                     embedding_provider=embedding_provider,
                     llm_model=llm_model,
                     llm_timeout=120,
@@ -465,23 +636,32 @@ class ExperimentsViewSet(viewsets.ViewSet):
                 with _JOBS_LOCK:
                     j = _load_jobs()
                     if job_id in j:
-                        j[job_id]["status"] = "cancelled" if cancel_event.is_set() else "completed"
-                        j[job_id]["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                        j[job_id]["celery_task_id"] = async_res.id
                         _save_jobs(j)
-            except Exception as exc:
-                with _JOBS_LOCK:
-                    j = _load_jobs()
-                    if job_id in j:
-                        j[job_id]["status"] = "cancelled" if cancel_event.is_set() else "failed"
-                        j[job_id]["error"] = str(exc)
-                        j[job_id]["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                        _save_jobs(j)
-            finally:
-                _ACTIVE_CANCEL_FLAGS.pop(run_id, None)
+                return Response(
+                    {"job_id": job_id, "run_id": run_id, "status": "queued", "executor": "celery", "celery_task_id": async_res.id},
+                    status=status.HTTP_202_ACCEPTED,
+                )
+            except Exception:
+                use_celery = False
+
+        def _worker():
+            execute_experiment_job(
+                job_id=job_id,
+                run_id=run_id,
+                methods=methods,
+                seed=seed,
+                limit=limit,
+                embedding_provider=embedding_provider,
+                llm_model=llm_model,
+                llm_timeout=120,
+                executor="thread",
+                cancel_event=cancel_event,
+            )
 
         threading.Thread(target=_worker, daemon=True).start()
         return Response(
-            {"job_id": job_id, "run_id": run_id, "status": "queued"},
+            {"job_id": job_id, "run_id": run_id, "status": "queued", "executor": "thread"},
             status=status.HTTP_202_ACCEPTED,
         )
 
@@ -490,11 +670,40 @@ class ExperimentsViewSet(viewsets.ViewSet):
         if not _is_manager_or_admin(request.user):
             return Response({"error": "Недостаточно прав."}, status=status.HTTP_403_FORBIDDEN)
         run_id = str(pk or "").strip()
+        if not _SAFE_RUN_ID.match(run_id):
+            return Response({"error": "Некорректный run_id."}, status=status.HTTP_400_BAD_REQUEST)
         ev = _ACTIVE_CANCEL_FLAGS.get(run_id)
-        if not ev:
+        if ev:
+            ev.set()
+        found_job = None
+        with _JOBS_LOCK:
+            jobs = _load_jobs()
+            for jid, j in jobs.items():
+                if j.get("run_id") == run_id and j.get("status") in ("queued", "running", "cancelling"):
+                    j["cancel_requested"] = True
+                    if j.get("status") == "queued":
+                        j["status"] = "cancelled"
+                        j["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                        j["duration_seconds"] = 0.0
+                    else:
+                        j["status"] = "cancelling"
+                    found_job = dict(j)
+                    _save_jobs(jobs)
+                    break
+        if not found_job and not ev:
             return Response({"error": "Активный запуск не найден."}, status=status.HTTP_404_NOT_FOUND)
-        ev.set()
-        return Response({"run_id": run_id, "status": "cancelling"})
+        if found_job and found_job.get("celery_task_id"):
+            try:
+                from celery import current_app
+                current_app.control.revoke(found_job["celery_task_id"], terminate=False)
+            except Exception:
+                pass
+        _log_system_event("experiment_cancel_requested", run_id, {"job_id": found_job.get("job_id") if found_job else None})
+        return Response({
+            "run_id": run_id,
+            "status": found_job.get("status", "cancelling") if found_job else "cancelling",
+            "cancel_requested": True,
+        })
 
     @action(detail=False, methods=["get"], url_path="compare")
     def compare(self, request):

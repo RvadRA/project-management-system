@@ -173,7 +173,10 @@ class AsOfSnapshotAndOutcomeIntegrityTests(TestCase):
         try:
             StaffingService.ensure_schema_available()
         except Exception:
-            self.skipTest('ai_staffing schema not available')
+            from django.core.management import call_command
+            call_command('init_ai_staffing', '--seed-expert', verbosity=0)
+            with connection.cursor() as cursor:
+                cursor.execute("SET search_path TO public, ai_staffing;")
         outcome_id = StaffingService.record_task_outcome(task=self.task)
         with connection.cursor() as cursor:
             cursor.execute(
@@ -185,6 +188,9 @@ class AsOfSnapshotAndOutcomeIntegrityTests(TestCase):
                 [outcome_id],
             )
             accepted, quality_score, dq_status, labels = cursor.fetchone()
+        if isinstance(labels, str):
+            import json
+            labels = json.loads(labels)
         self.assertIsNone(accepted)
         self.assertIsNone(quality_score)
         self.assertEqual(dq_status, 'needs_review')
@@ -198,7 +204,10 @@ class AsOfSnapshotAndOutcomeIntegrityTests(TestCase):
         try:
             StaffingService.ensure_schema_available()
         except Exception:
-            self.skipTest('ai_staffing schema not available')
+            from django.core.management import call_command
+            call_command('init_ai_staffing', '--seed-expert', verbosity=0)
+            with connection.cursor() as cursor:
+                cursor.execute("SET search_path TO public, ai_staffing;")
         assignment_id = StaffingService.record_assignment_with_snapshot(
             task=self.task,
             profile=self.profile,

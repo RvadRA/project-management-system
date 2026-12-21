@@ -86,6 +86,22 @@ export default function ModelRegistryBanner({ onModelChanged }: { onModelChanged
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [showAnalyticsModal, setShowAnalyticsModal] = useState(false);
   const [activatingId, setActivatingId] = useState<string | null>(null);
+  const [aiStatus, setAiStatus] = useState<{ chat_model?: string; embed_model?: string; available?: boolean } | null>(null);
+
+  useEffect(() => {
+    api.get('/ai/status/')
+      .then((res) => {
+        const d = res.data || {};
+        setAiStatus({
+          chat_model: d.chat_model || d.model || 'qwen3:4b',
+          embed_model: d.embed_model || 'qwen3-embedding:0.6b',
+          available: Boolean(d.available ?? d.ollama_available),
+        });
+      })
+      .catch(() => {
+        setAiStatus({ chat_model: 'qwen3:4b', embed_model: 'qwen3-embedding:0.6b', available: false });
+      });
+  }, []);
 
   const fetchModels = async () => {
     try {
@@ -351,7 +367,7 @@ export default function ModelRegistryBanner({ onModelChanged }: { onModelChanged
           </div>
         </div>
 
-        {/* Явные статусы вспомогательных моделей */}
+        {/* Явные статусы вспомогательных моделей и отдельных AI-компонентов */}
         <div className="mt-3 flex flex-wrap gap-2 text-[11px]">
           <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border ${effMeta.className}`}>
             <span className="font-semibold">Трудозатраты (Ridge):</span>
@@ -360,6 +376,22 @@ export default function ModelRegistryBanner({ onModelChanged }: { onModelChanged
           <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border ${deadMeta.className}`}>
             <span className="font-semibold">Сроки (LogReg):</span>
             {deadlineModel ? `${deadlineModel.version_label} · ` : ''}{deadMeta.label}
+          </span>
+          <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border ${
+            aiStatus?.available
+              ? 'text-cyan-300 border-cyan-500/30 bg-cyan-500/10'
+              : 'text-slate-300 border-slate-600/50 bg-slate-800/60'
+          }`}>
+            <span className="font-semibold">LLM (независимо от ML):</span>
+            {aiStatus?.chat_model || 'qwen3:4b'} · {aiStatus?.available ? 'доступна (Ollama)' : 'недоступна (fallback)'}
+          </span>
+          <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border ${
+            aiStatus?.available
+              ? 'text-violet-300 border-violet-500/30 bg-violet-500/10'
+              : 'text-slate-300 border-slate-600/50 bg-slate-800/60'
+          }`}>
+            <span className="font-semibold">Embeddings:</span>
+            {aiStatus?.embed_model || 'qwen3-embedding:0.6b'}
           </span>
         </div>
 

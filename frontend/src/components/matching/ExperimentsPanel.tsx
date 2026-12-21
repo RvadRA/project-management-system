@@ -66,6 +66,7 @@ interface ExperimentRecord {
   status: 'planned' | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
   started_at?: string | null;
   finished_at?: string | null;
+  duration_seconds?: number | null;
   duration_ms?: number;
   error_count?: number;
   error?: string | null;
@@ -332,6 +333,7 @@ export default function ExperimentsPanel() {
                   <th className="text-left px-3 py-2">Модель</th>
                   <th className="text-left px-3 py-2">Датасет</th>
                   <th className="text-left px-3 py-2">Статус</th>
+                  <th className="text-left px-3 py-2">Длительность</th>
                   <th className="text-left px-3 py-2">Ключевой результат</th>
                   <th className="text-right px-3 py-2">Действия</th>
                 </tr>
@@ -355,9 +357,14 @@ export default function ExperimentsPanel() {
                           {st.label}
                         </span>
                       </td>
+                      <td className="px-3 py-2 font-mono text-slate-400">
+                        {typeof exp.duration_seconds === 'number'
+                          ? `${exp.duration_seconds.toFixed(1)} с`
+                          : '—'}
+                      </td>
                       <td className="px-3 py-2 text-slate-200">{exp.key_result || '—'}</td>
                       <td className="px-3 py-2 text-right">
-                        {(exp.status === 'running' || exp.status === 'queued') && (
+                        {(exp.status === 'running' || exp.status === 'queued') ? (
                           <button
                             type="button"
                             onClick={e => { e.stopPropagation(); void handleCancel(exp.run_id); }}
@@ -365,6 +372,27 @@ export default function ExperimentsPanel() {
                           >
                             <XCircle size={12} /> Отменить
                           </button>
+                        ) : exp.status === 'completed' ? (
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={e => { e.stopPropagation(); handleExport(exp.run_id, 'csv'); }}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[10px]"
+                              title="Скачать CSV"
+                            >
+                              <Download size={10} /> CSV
+                            </button>
+                            <button
+                              type="button"
+                              onClick={e => { e.stopPropagation(); handleExport(exp.run_id, 'html'); }}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-indigo-600/70 hover:bg-indigo-500 text-white text-[10px]"
+                              title="Открыть отчёт / PDF"
+                            >
+                              Отчёт
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="text-slate-600">—</span>
                         )}
                       </td>
                     </tr>

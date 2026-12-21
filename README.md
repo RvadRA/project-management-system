@@ -74,21 +74,47 @@ npm run dev
 - **Frontend:** `http://localhost:5173`
 - **Backend API:** `http://localhost:8000`
 
-### Вариант B: База данных в Docker (порт `5433`, пользователь `pms_user`)
+### Вариант B: Локальный стек в Docker Compose (Windows 11 + host Ollama GPU)
 
-Если локальный PostgreSQL не установлен, можно поднять БД через [docker-compose.yml](docker-compose.yml):
+Для разработки на Windows 11 (16 GB RAM, RTX 3060) **Ollama остаётся на Windows** (для использования GPU), а контейнеры (`db`, `redis`, `backend`, `celery`, `frontend`) обращаются к ней через `http://host.docker.internal:11434`.
+
+В `.env` можно переключать активную БД:
+- `DB_NAME=pms_db` — основная рабочая база;
+- `DB_NAME=pms_synthv2_test` — тестовая база для разработки и проверки.
+
 ```powershell
-docker compose up -d db
-# (опционально с pgvector на порту 5434): docker compose --profile pgvector up -d db_pgvector
-# (опционально Redis + Celery): docker compose --profile workers up -d
+docker compose up --build
+docker compose ps
+docker compose logs -f backend
+docker compose logs -f celery
+docker compose down
 ```
-После этого запускайте Backend с портом `5433` и пользователем `pms_user`:
+> Команда `docker compose down` **не удаляет** данные PostgreSQL (volume `postgres_data` сохраняется). Удаление данных требует отдельной команды `docker compose down -v` (осторожно: удалит БД!).
+
+Для запуска периодического планировщика (опционально):
 ```powershell
-$env:DB_NAME="pms_db"
-$env:DB_USER="pms_user"
-$env:DB_HOST="127.0.0.1"
-$env:DB_PORT="5433"
-.\venv\Scripts\python.exe manage.py runserver
+docker compose --profile beat up -d
+```
+
+Проверка соединения с Ollama на Windows из контейнера `backend`:
+```powershell
+docker compose exec backend python -c "import requests; print(requests.get('http://host.docker.internal:11434/api/tags', timeout=5).json())"
+```
+
+### Режимы тестирования Ollama (`mock` / `local` / `server`)
+```powershell
+# CI и обычные unit-тесты (реальная Ollama явно пропускается)
+$env:OLLAMA_TEST_MODE="mock"
+.\venv\Scripts\python.exe manage.py test matching --noinput
+
+# Интеграционная проверка на локальной Ollama (qwen3:4b + qwen3-embedding:0.6b)
+$env:OLLAMA_TEST_MODE="local"
+.\venv\Scripts\python.exe manage.py test matching.tests.RealOllamaIntegrationTests --noinput
+
+# Проверка на удалённом сервере Ollama
+$env:OLLAMA_TEST_MODE="server"
+$env:OLLAMA_BASE_URL="http://your-ollama-host:11434"
+.\venv\Scripts\python.exe manage.py test matching.tests.RealOllamaIntegrationTests --noinput
 ```
 
 ### Локальный ИИ (Ollama) — опционально
@@ -142,6 +168,7 @@ npm --prefix frontend run build
    ```
 
 ## Архитектурные документы
+- [DOCKER_GUIDE_RU.md](DOCKER_GUIDE_RU.md) — подробная шпаргалка по Docker (запуск, остановка, логи, переключение БД и Ollama)
 - [docs/ARCHITECTURE_CANONICAL_DATA.md](docs/ARCHITECTURE_CANONICAL_DATA.md) — канонические источники данных (`public` и `ai_staffing`)
 - [experiments/README.md](experiments/README.md) — описание научного экспериментального стенда
 - [DEPLOYMENT_READINESS_RU.md](DEPLOYMENT_READINESS_RU.md) — инструкция по развёртыванию на сервере

@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import datetime
 import random
+import time
 from pathlib import Path
-from typing import Dict, Iterable, List, Sequence
+from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 from .embeddings import build_provider
 from .io import make_run_id, sha256_bytes, write_csv, write_json, write_jsonl
@@ -213,11 +214,15 @@ def run_experiment(dataset: Dataset, dataset_dir: Path, methods: Sequence[str],
                    run_id: str | None = None,
                    embedding_provider: str = "hashing",
                    llm_model: str = "qwen3:4b",
-                   llm_timeout: int = 180) -> Dict[str, object]:
+                   llm_timeout: int = 180,
+                   should_cancel: Optional[Callable[[], bool]] = None) -> Dict[str, object]:
     run_id = run_id or make_run_id(seed, prefix="synthetic" if dataset.synthetic else "real")
     output_dir = Path(output_root) / run_id
     output_dir.mkdir(parents=True, exist_ok=True)
+    started_at = datetime.datetime.now(datetime.timezone.utc)
+    wall_start = time.perf_counter()
     tasks = _select_tasks(dataset, limit, seed)
+    expected_rows = len(tasks) * len(methods)
     excluded = all_task_ids(dataset)
     registry = _build_methods(methods, seed, embedding_provider, llm_model, llm_timeout)
     embedding_meta = {}
@@ -232,10 +237,17 @@ def run_experiment(dataset: Dataset, dataset_dir: Path, methods: Sequence[str],
 
     rows: List[Dict[str, object]] = []
     ranking_rows: List[Dict[str, object]] = []
+    cancelled = False
     for task in tasks:
+        if should_cancel is not None and should_cancel():
+            cancelled = True
+            break
         safe_task = method_task(task)
         assert_no_label(safe_task)
         for method in methods:
+            if should_cancel is not None and should_cancel():
+                cancelled = True
+                break
             method_impl = registry[method]
             try:
                 result = method_impl.run(safe_task, dataset.employees, excluded)
@@ -256,10 +268,18 @@ def run_experiment(dataset: Dataset, dataset_dir: Path, methods: Sequence[str],
                 "latency_ms": result.latency_ms, "error": result.error,
                 "meta": result.meta,
             })
+        if cancelled:
+            break
+
+    finished_at = datetime.datetime.now(datetime.timezone.utc)
+    duration_seconds = round(max(0.0, time.perf_counter() - wall_start), 3)
+    final_status = "cancelled" if cancelled else "completed"
 
     metrics_by_method = {}
     for method in methods:
         method_rows = [row for row in rows if row["method"] == method]
+        if not method_rows:
+            continue
         metrics_by_method[method] = {
             "overall": calculate_metrics(method_rows, len(dataset.employees)),
             "by_scenario": calculate_by_scenario(method_rows, len(dataset.employees)),
@@ -331,9 +351,17 @@ def run_experiment(dataset: Dataset, dataset_dir: Path, methods: Sequence[str],
         "llm_prompt_version": PROMPT_VERSION if any(m in methods for m in ("direct_llm", "llm_semantic", "llm_rag", "full_hybrid")) else None,
         "method_rules": {method: METHOD_RULES[method] for method in methods},
         "unknown_workload_policy": "neutral_0.5_scaled_by_present_share",
+        "status": final_status,
+        "cancelled": cancelled,
+        "partial": cancelled and len(rows) > 0,
+        "completed_task_method_rows": len(rows),
+        "expected_task_method_rows": expected_rows,
+        "started_at_utc": started_at.isoformat(),
+        "finished_at_utc": finished_at.isoformat(),
+        "duration_seconds": duration_seconds,
         "production_scoring_modified": False,
         "database_writes": False,
-        "created_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "created_at_utc": started_at.isoformat(),
     }
     write_json(output_dir / "run_config.json", run_config)
     write_csv(output_dir / "per_task.csv", rows, PER_TASK_FIELDS)
@@ -341,6 +369,7 @@ def run_experiment(dataset: Dataset, dataset_dir: Path, methods: Sequence[str],
     write_jsonl(output_dir / "rankings.jsonl", ranking_rows)
     write_json(output_dir / "metrics.json", {
         "run_id": run_id,
+        "status": final_status,
         "synthetic": dataset.synthetic,
         "methods": metrics_by_method,
         "pairwise_top1_agreement": agreement,
@@ -354,8 +383,14 @@ def run_experiment(dataset: Dataset, dataset_dir: Path, methods: Sequence[str],
     ])
     return {
         "run_id": run_id,
+        "status": final_status,
+        "cancelled": cancelled,
+        "started_at_utc": started_at.isoformat(),
+        "finished_at_utc": finished_at.isoformat(),
+        "duration_seconds": duration_seconds,
         "output_dir": str(output_dir),
         "rows": len(rows),
+        "expected_rows": expected_rows,
         "summary": summary_rows,
         "metrics": metrics_by_method,
         "pairwise_top1_agreement": agreement,
