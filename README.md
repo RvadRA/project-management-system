@@ -23,6 +23,7 @@
    - **AI Staffing (`K, P, T, Q, A, D`):** извлечение навыков через LLM (`TASK_ANALYSIS_SCHEMA`) с fallback по каталогу, жёсткие фильтры обязательных навыков и доступности, байесовский расчёт `T`, RAG-источники из Базы знаний, прогноз трудозатрат (`Ridge`, `P10–P90 ч`) и срока (`Deadline LogReg`), честные объяснения и `data_gaps`.
    - **Эвристический подбор (`w₁–w₅`):** настраиваемые веса (компетенции, опыт, доступность, результаты, бюджет).
    - **Управление моделями:** отдельная вкладка с реестром версий, выбором алгоритма (`LogReg balanced` / `CatBoost balanced`), обучением по чистым историческим снимкам `v2.0-asof` (`time_holdout`), откатом версий и аналитикой (`VIF`, `PSI`, калибровка, `Acceptance Rate`).
+   - **Эксперименты (`/matching` → вкладка «Эксперименты»):** реальный статус и история запусков из `/api/matching/experiments/`, сравнительная таблица и 5 графиков (`Top-1/Top-3`, `MRR/NDCG@3`, `Coverage/False Excl.`, `Latency p50`, абляция `E1–E8`), автоматический научный вывод и экспорт (`CSV / JSON / печатный отчёт PDF`).
 3. **Непрерывное обучение и эксперименты**
    - Исторические снимки `as_of` (без временной утечки), история навыков (`EmployeeSkillHistory`) и загрузки (`WorkloadEntryHistory`), учёт командного вклада (`EmployeeTaskContribution`) и модулей проекта (`ProjectModule`), IPS-взвешивание в `StaffingMLTrainer`.
    - Воспроизводимый экспериментальный стенд `matching/experiments/` (`rule`, `embedding`, `hybrid`, `ml_logreg`, `gbdt_balanced`, `ltr_catboost`, `direct_llm`, `random`, `popularity`).

@@ -11,7 +11,8 @@ from .io import make_run_id, sha256_bytes, write_csv, write_json, write_jsonl
 from .llm import PROMPT_VERSION
 from .methods import (
     METHOD_RULES, BaseMethod, CatBoostLTRMethod, DirectLLMMethod, EmbeddingMethod,
-    GBDTRankerMethod, HybridMethod, MLRankerMethod, MethodResult, MethodUnavailable,
+    FullHybridMethod, GBDTRankerMethod, HybridMethod, LLMRagMethod, LLMSemanticMethod,
+    MLRankerMethod, MethodResult, MethodUnavailable,
     PopularityMethod, RandomMethod, RuleMethod,
 )
 from .metrics import calculate_by_scenario, calculate_metrics, explanation_factuality, rank_of, ndcg_at_3
@@ -48,7 +49,8 @@ SUMMARY_FIELDS = [
 def _build_methods(methods: Sequence[str], seed: int, provider_name: str,
                    llm_model: str, llm_timeout: int) -> Dict[str, BaseMethod]:
     provider = None
-    if "embedding" in methods or "hybrid" in methods:
+    needs_emb = any(m in methods for m in ("embedding", "hybrid", "llm_semantic", "full_hybrid"))
+    if needs_emb:
         provider = build_provider(provider_name)
     registry: Dict[str, BaseMethod] = {}
     for method in methods:
@@ -64,6 +66,12 @@ def _build_methods(methods: Sequence[str], seed: int, provider_name: str,
             registry[method] = HybridMethod(provider, seed)
         elif method == "direct_llm":
             registry[method] = DirectLLMMethod(llm_model, timeout=llm_timeout, seed=seed)
+        elif method == "llm_semantic":
+            registry[method] = LLMSemanticMethod(provider, llm_model, timeout=llm_timeout, seed=seed)
+        elif method == "llm_rag":
+            registry[method] = LLMRagMethod(llm_model, timeout=llm_timeout, seed=seed)
+        elif method == "full_hybrid":
+            registry[method] = FullHybridMethod(provider, llm_model, timeout=llm_timeout, seed=seed)
         elif method == "ml_logreg":
             registry[method] = MLRankerMethod(seed)
         elif method == "gbdt_balanced":
@@ -142,8 +150,8 @@ def _row_for(task: Task, method: str, result: MethodResult, run_id: str,
         "embedding_provider": embedding_meta.get("provider"),
         "embedding_synthetic_vectors": embedding_meta.get("synthetic_vectors"),
         "embedding_model": embedding_meta.get("model"),
-        "llm_model": llm_model if method == "direct_llm" else None,
-        "prompt_version": PROMPT_VERSION if method == "direct_llm" else None,
+        "llm_model": llm_model if method in ("direct_llm", "llm_semantic", "llm_rag", "full_hybrid") else None,
+        "prompt_version": PROMPT_VERSION if method in ("direct_llm", "llm_semantic", "llm_rag", "full_hybrid") else None,
     }
     row["explanation_factuality"] = explanation_factuality(row) if target else None
     return row
@@ -213,8 +221,9 @@ def run_experiment(dataset: Dataset, dataset_dir: Path, methods: Sequence[str],
     excluded = all_task_ids(dataset)
     registry = _build_methods(methods, seed, embedding_provider, llm_model, llm_timeout)
     embedding_meta = {}
-    if "embedding" in methods or "hybrid" in methods:
-        provider = registry["embedding"].provider if "embedding" in methods else registry["hybrid"].provider
+    emb_key = next((m for m in ("embedding", "hybrid", "llm_semantic", "full_hybrid") if m in methods), None)
+    if emb_key:
+        provider = registry[emb_key].provider
         embedding_meta = dict(provider.metadata())
         if embedding_meta.get("dimensions") is None and embedding_meta.get("provider") == "ollama":
             model_name = str(embedding_meta.get("model") or "")
@@ -318,8 +327,8 @@ def run_experiment(dataset: Dataset, dataset_dir: Path, methods: Sequence[str],
         "no_target_task_count": sum(1 for task in tasks if not task.target_employee_id),
         "embedding_provider": embedding_meta or None,
         "environment": _env_metadata(),
-        "llm_model": llm_model if "direct_llm" in methods else None,
-        "llm_prompt_version": PROMPT_VERSION if "direct_llm" in methods else None,
+        "llm_model": llm_model if any(m in methods for m in ("direct_llm", "llm_semantic", "llm_rag", "full_hybrid")) else None,
+        "llm_prompt_version": PROMPT_VERSION if any(m in methods for m in ("direct_llm", "llm_semantic", "llm_rag", "full_hybrid")) else None,
         "method_rules": {method: METHOD_RULES[method] for method in methods},
         "unknown_workload_policy": "neutral_0.5_scaled_by_present_share",
         "production_scoring_modified": False,

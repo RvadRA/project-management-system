@@ -491,8 +491,9 @@ class StaffingService:
         skill_decay = {}
         ref_day = as_of.date() if as_of is not None else datetime.date.today()
         for es in emp_skills:
-            if getattr(es, 'last_used_at', None):
-                days_ago = max(0, (ref_day - es.last_used_at).days)
+            last_used = getattr(es, 'last_used_at', None)
+            if last_used and (as_of is None or last_used <= ref_day):
+                days_ago = max(0, (ref_day - last_used).days)
                 gamma = max(0.7, math.exp(-days_ago / 730.0))
                 skill_decay[es.skill.name.lower()] = gamma
                 skill_decay[es.skill_id] = gamma
@@ -510,12 +511,18 @@ class StaffingService:
                 seen_sids = set()
                 user_skills = {}
                 user_skill_ids = {}
+                skill_decay = {}
                 for hr in hist_rows:
                     if hr.skill_id in seen_sids:
                         continue
                     seen_sids.add(hr.skill_id)
                     user_skills[hr.skill.name.lower()] = hr.level
                     user_skill_ids[hr.skill_id] = hr.level
+                    hr_day = hr.recorded_at.date() if hr.recorded_at else ref_day
+                    days_ago = max(0, (ref_day - hr_day).days)
+                    gamma = max(0.7, math.exp(-days_ago / 730.0))
+                    skill_decay[hr.skill.name.lower()] = gamma
+                    skill_decay[hr.skill_id] = gamma
 
         k_matched: List[str] = []
         k_below_minimum: List[str] = []
@@ -689,12 +696,10 @@ class StaffingService:
                         if getattr(e.workload_entry, 'project_id', None) != project.id
                     ]
             else:
-                period_entries = list(
-                    profile.active_entries().filter(start_date__lte=task_due, end_date__gte=ref_date)
-                )
-                workload_known = bool(period_entries)
-                if project:
-                    period_entries = [e for e in period_entries if e.project_id != project.id]
+                # Без временной утечки: при as_of не подставляем текущую загрузку.
+                period_entries = []
+                workload_known = False
+                data_gaps.append("Нет исторических записей загрузки на as_of (A рассчитана от нейтральных 50%)")
         else:
             period_entries = list(
                 profile.active_entries().filter(start_date__lte=task_due, end_date__gte=ref_date)
@@ -890,11 +895,15 @@ class StaffingService:
         apply_filters: bool = True,
         user: Any = None,
         task_analysis_meta: Optional[Dict[str, Any]] = None,
+        as_of: Optional[datetime.datetime] = None,
     ) -> Dict[str, Any]:
         """
         Генерирует рекомендацию подбора для задачи с едиными жёсткими фильтрами
         и честными объяснениями, сохраняет результаты в ai_staffing.
+        Использует строгий исторический расчёт as_of и исключает саму задачу.
         """
+        effective_as_of = as_of or timezone.now()
+        exclude_tid = getattr(task, 'id', None)
         model_info = cls.get_active_model()
         task_uuid = cls.sync_task(task)
         planned_hours = float(getattr(task, 'estimated_hours', None) or (task.get('estimated_hours') if isinstance(task, dict) else 8.0) or 8.0)
@@ -907,7 +916,11 @@ class StaffingService:
         candidates_data = []
         for prof in candidate_profiles:
             emp_uuid = cls.sync_employee(prof)
-            crit, meta = cls.calculate_criteria_with_meta(prof, task, required_skills)
+            crit, meta = cls.calculate_criteria_with_meta(
+                prof, task, required_skills,
+                as_of=effective_as_of,
+                exclude_task_id=exclude_tid,
+            )
             score, prob = cls.score_candidate(crit, model_info)
             contrib_info = cls.explain_contributions(crit, model_info)
             effort_info = cls.predict_effort(crit, planned_hours)
@@ -1042,6 +1055,8 @@ class StaffingService:
                     "task_title": task.name,
                     "task_type": task.task_type,
                     "complexity": task.risk_level,
+                    "as_of": effective_as_of.isoformat(),
+                    "excluded_task_id": exclude_tid,
                     "required_skills": required_skills or [],
                     "skill_sources": analysis_meta.get("skill_sources", []),
                     "analysis_model": analysis_meta.get("model_name"),
@@ -1218,16 +1233,21 @@ class StaffingService:
         candidate_id: Optional[str] = None,
         assigned_by: str = "pm",
         decision_reason: Optional[str] = None,
+        as_of: Optional[datetime.datetime] = None,
     ) -> str:
         """
         Фиксирует назначение сотрудника на задачу и создаёт неизменяемый снимок
-        характеристик кандидата на момент назначения (task_assignment_snapshots).
+        характеристик кандидата строго на момент назначения (task_assignment_snapshots).
         Если передан recommendation_id — фиксирует решение ПМ в assignment_decisions.
         """
         cls.ensure_schema_available()
+        effective_as_of = as_of or timezone.now()
+        exclude_tid = getattr(task, 'id', None)
         task_uuid = cls.sync_task(task)
         emp_uuid = cls.sync_employee(profile)
-        crit = cls.calculate_criteria(profile, task)
+        crit, meta = cls.calculate_criteria_with_meta(
+            profile, task, as_of=effective_as_of, exclude_task_id=exclude_tid,
+        )
 
         with connection.cursor() as cursor:
             cursor.execute("""
@@ -1285,14 +1305,14 @@ class StaffingService:
                     metadata={"rank_position": rank_position, "assignment_id": assignment_id},
                 )
 
-            # Сохранение снимка на момент назначения
+            # Сохранение снимка на момент назначения (строго as_of)
             cursor.execute("""
                 INSERT INTO ai_staffing.task_assignment_snapshots (
                     assignment_id, employee_id, task_id, captured_at, feature_values,
                     criterion_k, criterion_p, criterion_t, criterion_q, criterion_a, criterion_d,
                     project_context, workload_context, feature_schema_version
                 ) VALUES (
-                    %s, %s, %s, now(), %s::jsonb,
+                    %s, %s, %s, %s, %s::jsonb,
                     %s, %s, %s, %s, %s, %s,
                     %s::jsonb, %s::jsonb, 'v2.0-asof'
                 );
@@ -1300,10 +1320,19 @@ class StaffingService:
                 assignment_id,
                 emp_uuid,
                 task_uuid,
+                effective_as_of,
                 json.dumps(crit),
                 crit["K"], crit["P"], crit["T"], crit["Q"], crit["A"], crit["D"],
-                json.dumps({"project_id": str(task.workflow.project.id if task.workflow and task.workflow.project else "")}),
-                json.dumps({"current_workload_pct": profile.current_workload_percentage})
+                json.dumps({
+                    "project_id": str(task.workflow.project.id if task.workflow and task.workflow.project else ""),
+                    "as_of": effective_as_of.isoformat(),
+                    "excluded_task_id": exclude_tid,
+                    "data_gaps": meta.get("data_gaps", []),
+                }, ensure_ascii=False),
+                json.dumps({
+                    "workload_known": meta.get("availability", {}).get("workload_known", False),
+                    "avg_load_percent": meta.get("availability", {}).get("avg_load_percent"),
+                }, ensure_ascii=False),
             ])
 
             return assignment_id
@@ -1313,17 +1342,25 @@ class StaffingService:
         cls,
         task: WorkflowTask,
         assignment_id: Optional[str] = None,
-        accepted: bool = True,
-        quality_score: float = 85.0,
-        critical_defects: int = 0,
-        total_defects: int = 0,
-        rework_count: int = 0,
+        accepted: Optional[bool] = None,
+        quality_score: Optional[float] = None,
+        critical_defects: Optional[int] = None,
+        total_defects: Optional[int] = None,
+        rework_count: Optional[int] = None,
         actual_effort_hours: Optional[float] = None,
         comment: str = "",
+        is_synthetic: bool = False,
+        source: str = "manual",
+        assessed_by: Optional[str] = None,
+        data_quality_status: Optional[str] = None,
     ) -> str:
         """
         Записывает фактический результат выполнения задачи в task_executions и task_outcomes.
-        Эти данные используются в качестве целевых меток (target) при машинном обучении.
+        Неизвестные фактические метрики НЕ подменяются искусственно хорошими значениями:
+        - отсутствующие quality_score/accepted/on_time сохраняются как NULL;
+        - для колонок дефектов/возвратов с ограничением NOT NULL в БД факт отсутствия
+          явно фиксируется флагами *_recorded в outcome_labels;
+        - синтетические исходы помечаются synthetic=True и data_quality_status='needs_review'.
         """
         cls.ensure_schema_available()
         if not task.assigned_to or not hasattr(task.assigned_to, 'profile'):
@@ -1351,8 +1388,43 @@ class StaffingService:
             on_time = None
 
         # Целевой бинарный показатель успешности:
-        # задача принята, нет критических дефектов, не более 1 возврата на доработку и качество >= 70
-        target_success = bool(accepted and critical_defects == 0 and rework_count <= 1 and quality_score >= 70.0)
+        # None если фактических данных недостаточно, чтобы не создавать ложноположительные метки.
+        all_success_fields_known = (
+            accepted is not None
+            and quality_score is not None
+            and critical_defects is not None
+            and rework_count is not None
+        )
+        explicit_failure = (
+            (accepted is False)
+            or (critical_defects is not None and critical_defects > 0)
+            or (rework_count is not None and rework_count > 1)
+            or (quality_score is not None and quality_score < 70.0)
+        )
+        if explicit_failure:
+            target_success: Optional[bool] = False
+        elif all_success_fields_known:
+            target_success = True
+        else:
+            target_success = None
+
+        effective_status = data_quality_status
+        if effective_status is None:
+            if is_synthetic:
+                effective_status = 'needs_review'
+            elif all_success_fields_known:
+                effective_status = 'valid'
+            else:
+                effective_status = 'needs_review'
+
+        effective_assessed_by = assessed_by or ('synthetic_backfill' if is_synthetic else 'evaluator')
+        db_critical = int(critical_defects) if critical_defects is not None else 0
+        db_total = int(total_defects) if total_defects is not None else db_critical
+        if db_total < db_critical:
+            db_total = db_critical
+        db_rework = int(rework_count) if rework_count is not None else 0
+        acceptance_score = (100.0 if accepted else 0.0) if accepted is not None else None
+        exec_status = 'completed' if accepted is True else 'in_progress'
         review_comment = (comment or task.review_comment or "").strip()
 
         with connection.cursor() as cursor:
@@ -1370,12 +1442,12 @@ class StaffingService:
                 assignment_id,
                 emp_uuid,
                 task.started_at or finished_at,
-                finished_at if accepted else None,
+                finished_at if accepted is True else None,
                 planned_hours,
                 actual_hours,
                 task.due_date,
-                finished_at if accepted else None,
-                'completed' if accepted else 'in_progress',
+                finished_at if accepted is True else None,
+                exec_status,
             ])
             exec_id = str(cursor.fetchone()[0])
 
@@ -1387,29 +1459,37 @@ class StaffingService:
                     on_time, effort_deviation_pct, outcome_labels,
                     data_quality_status, assessed_by
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, 'valid', 'evaluator'
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s
                 ) RETURNING outcome_id;
             """, [
                 exec_id,
                 accepted,
-                100.0 if accepted else 0.0,
+                acceptance_score,
                 quality_score,
-                critical_defects,
-                total_defects,
-                rework_count,
+                db_critical,
+                db_total,
+                db_rework,
                 on_time,
                 effort_dev_pct,
                 json.dumps({
                     "target_success": target_success,
+                    "quality_score_recorded": quality_score is not None,
+                    "critical_defects_recorded": critical_defects is not None,
+                    "total_defects_recorded": total_defects is not None,
+                    "rework_count_recorded": rework_count is not None,
                     "actual_effort_recorded": actual_hours is not None,
+                    "synthetic": bool(is_synthetic),
+                    "source": source,
                     "review_comment": review_comment,
-                    "recorded_at": timezone.now().isoformat()
-                }, ensure_ascii=False)
+                    "recorded_at": timezone.now().isoformat(),
+                }, ensure_ascii=False),
+                effective_status,
+                effective_assessed_by,
             ])
             outcome_id = str(cursor.fetchone()[0])
 
             # 3. Если задача принята — закрываем активное назначение
-            if accepted:
+            if accepted is True:
                 if assignment_id:
                     cursor.execute("""
                         UPDATE ai_staffing.task_assignments

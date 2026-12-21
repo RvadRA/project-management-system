@@ -259,7 +259,11 @@ class Command(BaseCommand):
                         total_defects=total_defects,
                         rework_count=rework_count,
                         actual_effort_hours=actual_hours,
-                        comment=f"Сформировано из завершённой исторической задачи ({ASOF_SCHEMA_VERSION})",
+                        comment=f"Синтетический исход из завершённой задачи ({ASOF_SCHEMA_VERSION})",
+                        is_synthetic=True,
+                        source="backfill_heuristic",
+                        assessed_by="synthetic_backfill",
+                        data_quality_status="needs_review",
                     )
 
                 created += 1

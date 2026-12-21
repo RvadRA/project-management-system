@@ -65,6 +65,21 @@ METHOD_RULES: Dict[str, str] = {
         "combined 0.5*rule + 0.5*sigmoid(ltr_score); falls back to rule score if "
         "catboost is unavailable or < 10 samples."
     ),
+    "llm_semantic": (
+        "LLM + Semantic Search (E6): same hard filter; computes semantic cosine "
+        "similarity (EmbeddingProvider) between task and candidate history, passes "
+        "similarity alongside anonymized facts to local qwen3:4b for JSON ranking."
+    ),
+    "llm_rag": (
+        "LLM + RAG (E7): same hard filter; retrieves relevant project/domain "
+        "documentation snippets (from KnowledgeMaterial or deterministic domain "
+        "reglament context when DB docs are unavailable) and injects them into "
+        "the qwen3:4b ranking prompt."
+    ),
+    "full_hybrid": (
+        "Full Hybrid (E8): same hard filter; fuses expert rule score (0.45), "
+        "semantic cosine similarity (0.25), and RAG-augmented LLM ranking score (0.30)."
+    ),
 }
 
 
@@ -868,4 +883,304 @@ class CatBoostLTRMethod(MLRankerMethod):
             excluded=filtered.excluded,
             latency_ms=round((time.perf_counter() - started) * 1000, 2),
             meta={"algorithm": "catboost_yetirank", "samples": len(y_train)},
+        )
+
+
+def _experiment_rag_context(task: Task) -> tuple[str, List[str]]:
+    """Retrieve deterministic project/domain documentation context for RAG ablation."""
+    docs: List[tuple[str, str]] = []
+    # Try real KnowledgeMaterial rows in DB when running inside configured Django environment
+    try:
+        from assistant.models import KnowledgeMaterial
+        query_terms = [t.lower() for t in (task.title, task.domain, task.task_type) if t]
+        for skill in task.required_skills:
+            query_terms.append(skill.name.lower())
+        qs = KnowledgeMaterial.objects.all().order_by("id")[:25]
+        for mat in qs:
+            title = (mat.title or "").strip()
+            body = (mat.text_instruction or "").strip()
+            if not body:
+                continue
+            hay = f"{title} {body}".lower()
+            if any(term and term in hay for term in query_terms):
+                docs.append((title or f"Документ #{mat.id}", body[:400]))
+                if len(docs) >= 3:
+                    break
+    except Exception:
+        pass
+
+    if not docs:
+        skills_str = ", ".join(s.name for s in task.required_skills) or "не указаны"
+        docs.append((
+            f"Регламент домена {task.domain}",
+            f"Для задач типа {task.task_type} в домене {task.domain} приоритет отдаётся "
+            f"подтверждённым навыкам ({skills_str}), релевантному опыту в домене и "
+            "подтверждённой доступности без перегрузки.",
+        ))
+        docs.append((
+            "Стандарт оценки рисков сроков",
+            "Если workload_known=false, загрузка считается неопределённой (neutral 0.5). "
+            "Кандидаты с подтверждённым соблюдением сроков получают приоритет при прочих равных.",
+        ))
+
+    titles = [t for t, _ in docs]
+    text = "\n\n".join(f"[{t}]\n{b}" for t, b in docs)
+    return text, titles
+
+
+class LLMSemanticMethod(DirectLLMMethod):
+    """E6: LLM ranking enriched with real semantic cosine similarity."""
+
+    name = "llm_semantic"
+
+    def __init__(self, provider: EmbeddingProvider, model: str, timeout: int = 180, seed: int = 42):
+        super().__init__(model=model, timeout=timeout, seed=seed)
+        self.provider = provider
+
+    def run(self, task: Task, employees: Sequence[Employee],
+            excluded_task_ids: Iterable[str] = ()) -> MethodResult:
+        started = time.perf_counter()
+        excluded = self._excluded(task, excluded_task_ids)
+        filtered = filter_candidates(task, employees, excluded)
+        if not filtered.eligible:
+            return MethodResult(
+                method=self.name, eligible=[], excluded=filtered.excluded,
+                latency_ms=round((time.perf_counter() - started) * 1000, 2),
+                meta={"model": self.model, "embedding": self.provider.metadata()},
+            )
+        try:
+            task_vec = self.provider.embed(task_text(task))
+            sim_map: Dict[str, float] = {}
+            payloads = []
+            for item in filtered.eligible:
+                history = history_at(item.employee, task.assigned_at, excluded)
+                emp_vec = self.provider.embed(employee_text(item.employee, history))
+                sim = cosine(task_vec, emp_vec)
+                sim_map[item.employee.id] = sim
+                availability = item.details["availability"]
+                payloads.append({
+                    "id": item.employee.id,
+                    "position": item.employee.position,
+                    "domain": item.employee.domain,
+                    "skills": [{"name": s.name, "level": s.level} for s in item.employee.skills],
+                    "matched_skills": item.details["competence"].get("matched", []),
+                    "semantic_similarity": round(sim, 4),
+                    "availability_percent": round(float(availability["score"]) * 100, 1),
+                    "workload_known": bool(availability.get("workload_known")),
+                    "avg_load_percent": availability.get("avg_load_percent"),
+                    "completed_tasks": len(history),
+                    "on_time_tasks": sum(1 for row in history if row.on_time),
+                    "hourly_rate": item.employee.hourly_rate,
+                })
+            result = rank_with_llm(
+                self._task_payload(task), payloads,
+                [item.employee.id for item in filtered.eligible],
+                model=self.model, timeout=self.timeout, seed=self.seed,
+            )
+        except Exception as exc:
+            raise MethodUnavailable(f"{self.name}: {exc}") from exc
+
+        by_id = {item.employee.id: item for item in filtered.eligible}
+        ranked = []
+        n = max(len(result.ranking), 1)
+        for index, employee_id in enumerate(result.ranking):
+            item = by_id[employee_id]
+            sim = sim_map.get(employee_id, 0.0)
+            explanation = (result.reasons.get(employee_id) or item.explanation) + " " + _semantic_note(self.provider, sim)
+            ranked.append(RankedCandidate(
+                employee_id=employee_id,
+                score=round(1.0 - index / n, 6),
+                explanation=explanation,
+                details={
+                    "semantic_similarity": round(sim, 6),
+                    "llm_reason": result.reasons.get(employee_id),
+                    "rule_score_for_reference": round(item.total_score, 6),
+                },
+                source=self.name,
+            ))
+        return MethodResult(
+            method=self.name,
+            ranked=ranked,
+            eligible=[item.employee.id for item in filtered.eligible],
+            excluded=filtered.excluded,
+            latency_ms=round((time.perf_counter() - started) * 1000, 2),
+            meta={
+                "model": self.model,
+                "calls": result.calls,
+                "prompt_version": PROMPT_VERSION,
+                "embedding": self.provider.metadata(),
+            },
+        )
+
+
+class LLMRagMethod(DirectLLMMethod):
+    """E7: LLM ranking augmented with retrieved project/domain documentation (RAG)."""
+
+    name = "llm_rag"
+
+    def run(self, task: Task, employees: Sequence[Employee],
+            excluded_task_ids: Iterable[str] = ()) -> MethodResult:
+        started = time.perf_counter()
+        excluded = self._excluded(task, excluded_task_ids)
+        filtered = filter_candidates(task, employees, excluded)
+        if not filtered.eligible:
+            return MethodResult(
+                method=self.name, eligible=[], excluded=filtered.excluded,
+                latency_ms=round((time.perf_counter() - started) * 1000, 2),
+                meta={"model": self.model, "calls": 0, "prompt_version": f"{PROMPT_VERSION}_rag"},
+            )
+        rag_text, rag_titles = _experiment_rag_context(task)
+        payloads = []
+        for item in filtered.eligible:
+            history = history_at(item.employee, task.assigned_at, excluded)
+            availability = item.details["availability"]
+            payloads.append({
+                "id": item.employee.id,
+                "position": item.employee.position,
+                "domain": item.employee.domain,
+                "skills": [{"name": s.name, "level": s.level} for s in item.employee.skills],
+                "matched_skills": item.details["competence"].get("matched", []),
+                "availability_percent": round(float(availability["score"]) * 100, 1),
+                "workload_known": bool(availability.get("workload_known")),
+                "avg_load_percent": availability.get("avg_load_percent"),
+                "completed_tasks": len(history),
+                "on_time_tasks": sum(1 for row in history if row.on_time),
+                "hourly_rate": item.employee.hourly_rate,
+            })
+        try:
+            result = rank_with_llm(
+                self._task_payload(task), payloads,
+                [item.employee.id for item in filtered.eligible],
+                model=self.model, timeout=self.timeout, seed=self.seed,
+                rag_context=rag_text,
+            )
+        except LLMUnavailable as exc:
+            raise MethodUnavailable(str(exc)) from exc
+
+        by_id = {item.employee.id: item for item in filtered.eligible}
+        ranked = []
+        n = max(len(result.ranking), 1)
+        for index, employee_id in enumerate(result.ranking):
+            item = by_id[employee_id]
+            ranked.append(RankedCandidate(
+                employee_id=employee_id,
+                score=round(1.0 - index / n, 6),
+                explanation=result.reasons.get(employee_id) or item.explanation,
+                details={
+                    "rag_doc_titles": rag_titles,
+                    "llm_reason": result.reasons.get(employee_id),
+                    "rule_score_for_reference": round(item.total_score, 6),
+                },
+                source=self.name,
+            ))
+        return MethodResult(
+            method=self.name,
+            ranked=ranked,
+            eligible=[item.employee.id for item in filtered.eligible],
+            excluded=filtered.excluded,
+            latency_ms=round((time.perf_counter() - started) * 1000, 2),
+            meta={
+                "model": self.model,
+                "calls": result.calls,
+                "prompt_version": f"{PROMPT_VERSION}_rag",
+                "rag_doc_titles": rag_titles,
+                "rag_docs_count": len(rag_titles),
+            },
+        )
+
+
+class FullHybridMethod(DirectLLMMethod):
+    """E8: Full hybrid = 0.45*rule + 0.25*semantic + 0.30*LLM(RAG)."""
+
+    name = "full_hybrid"
+
+    def __init__(self, provider: EmbeddingProvider, model: str, timeout: int = 180, seed: int = 42):
+        super().__init__(model=model, timeout=timeout, seed=seed)
+        self.provider = provider
+
+    def run(self, task: Task, employees: Sequence[Employee],
+            excluded_task_ids: Iterable[str] = ()) -> MethodResult:
+        started = time.perf_counter()
+        excluded = self._excluded(task, excluded_task_ids)
+        filtered = filter_candidates(task, employees, excluded)
+        if not filtered.eligible:
+            return MethodResult(
+                method=self.name, eligible=[], excluded=filtered.excluded,
+                latency_ms=round((time.perf_counter() - started) * 1000, 2),
+                meta={"model": self.model, "embedding": self.provider.metadata()},
+            )
+        rag_text, rag_titles = _experiment_rag_context(task)
+        try:
+            task_vec = self.provider.embed(task_text(task))
+            sim_map: Dict[str, float] = {}
+            payloads = []
+            for item in filtered.eligible:
+                history = history_at(item.employee, task.assigned_at, excluded)
+                emp_vec = self.provider.embed(employee_text(item.employee, history))
+                sim = cosine(task_vec, emp_vec)
+                sim_map[item.employee.id] = sim
+                availability = item.details["availability"]
+                payloads.append({
+                    "id": item.employee.id,
+                    "position": item.employee.position,
+                    "domain": item.employee.domain,
+                    "skills": [{"name": s.name, "level": s.level} for s in item.employee.skills],
+                    "matched_skills": item.details["competence"].get("matched", []),
+                    "semantic_similarity": round(sim, 4),
+                    "availability_percent": round(float(availability["score"]) * 100, 1),
+                    "workload_known": bool(availability.get("workload_known")),
+                    "avg_load_percent": availability.get("avg_load_percent"),
+                    "completed_tasks": len(history),
+                    "on_time_tasks": sum(1 for row in history if row.on_time),
+                    "hourly_rate": item.employee.hourly_rate,
+                })
+            result = rank_with_llm(
+                self._task_payload(task), payloads,
+                [item.employee.id for item in filtered.eligible],
+                model=self.model, timeout=self.timeout, seed=self.seed,
+                rag_context=rag_text,
+            )
+        except Exception as exc:
+            raise MethodUnavailable(f"{self.name}: {exc}") from exc
+
+        n = max(len(result.ranking), 1)
+        llm_rank_score = {eid: 1.0 - idx / n for idx, eid in enumerate(result.ranking)}
+        ranked: List[RankedCandidate] = []
+        for item in filtered.eligible:
+            eid = item.employee.id
+            sim = sim_map.get(eid, 0.0)
+            l_score = llm_rank_score.get(eid, 0.0)
+            combined = 0.45 * item.total_score + 0.25 * sim + 0.30 * l_score
+            explanation = (
+                (result.reasons.get(eid) or item.explanation)
+                + f" Гибрид: rule={item.total_score:.2f}, sim={sim:.2f}, llm_rag={l_score:.2f}."
+            )
+            ranked.append(RankedCandidate(
+                employee_id=eid,
+                score=round(combined, 6),
+                explanation=explanation,
+                details={
+                    "rule_score": round(item.total_score, 6),
+                    "semantic_similarity": round(sim, 6),
+                    "llm_rag_score": round(l_score, 6),
+                    "rag_doc_titles": rag_titles,
+                    "formula": "0.45*rule+0.25*semantic+0.30*llm_rag",
+                },
+                source=self.name,
+            ))
+        ranked.sort(key=lambda row: (row.score, row.employee_id), reverse=True)
+        return MethodResult(
+            method=self.name,
+            ranked=ranked,
+            eligible=[item.employee.id for item in filtered.eligible],
+            excluded=filtered.excluded,
+            latency_ms=round((time.perf_counter() - started) * 1000, 2),
+            meta={
+                "model": self.model,
+                "calls": result.calls,
+                "prompt_version": f"{PROMPT_VERSION}_rag",
+                "rag_doc_titles": rag_titles,
+                "embedding": self.provider.metadata(),
+                "formula": "0.45*rule+0.25*semantic+0.30*llm_rag",
+            },
         )

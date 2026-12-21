@@ -94,7 +94,7 @@ def _post(messages: Sequence[dict], model: str, timeout: int, seed: int) -> dict
         raise LLMUnavailable(f"Ollama request failed: {exc}") from exc
 
 
-def _prompt(task_payload: dict, candidates: Sequence[dict]) -> str:
+def _prompt(task_payload: dict, candidates: Sequence[dict], rag_context: str = "") -> str:
     task_view = {
         key: task_payload.get(key)
         for key in (
@@ -103,6 +103,13 @@ def _prompt(task_payload: dict, candidates: Sequence[dict]) -> str:
         )
     }
     eligible_ids = [str(item["id"]) for item in candidates]
+    rag_block = ""
+    if rag_context and rag_context.strip():
+        rag_block = (
+            "\nСПРАВОЧНАЯ ДОКУМЕНТАЦИЯ ПРОЕКТА (RAG):\n"
+            + rag_context.strip()[:2500]
+            + "\n"
+        )
     return (
         "Ты помогаешь руководителю выбрать исполнителя задачи. "
         "Твой ответ — это ТОЛЬКО ранжирование кандидатов, а не описание задачи.\n"
@@ -114,8 +121,9 @@ def _prompt(task_payload: dict, candidates: Sequence[dict]) -> str:
         "reasons — только для первых трёх ID рейтинга.\n"
         "В каждом reason укажи хотя бы один совпавший обязательный навык и доступность. "
         "Если workload_known=false, нельзя писать, что кандидат полностью свободен.\n\n"
-        "ЗАДАЧА:\n" + json.dumps(task_view, ensure_ascii=False, sort_keys=True) + "\n\n"
-        "КАНДИДАТЫ:\n" + json.dumps(list(candidates), ensure_ascii=False, sort_keys=True) + "\n\n"
+        "ЗАДАЧА:\n" + json.dumps(task_view, ensure_ascii=False, sort_keys=True) + "\n"
+        + rag_block
+        + "\nКАНДИДАТЫ:\n" + json.dumps(list(candidates), ensure_ascii=False, sort_keys=True) + "\n\n"
         "Напоминание: ответ содержит ranking и reasons, а не поля задачи."
     )
 
@@ -154,12 +162,12 @@ def _validate(payload: dict, eligible_ids: Sequence[str]) -> tuple[List[str], Di
 
 def rank_with_llm(task_payload: dict, candidates: Sequence[dict],
                   eligible_ids: Sequence[str], model: str, timeout: int = 180,
-                  seed: int = 42) -> LLMRanking:
+                  seed: int = 42, rag_context: str = "") -> LLMRanking:
     if not eligible_ids:
         return LLMRanking([], {}, 0.0, 0)
     messages = [
         {"role": "system", "content": "Return only valid JSON. Never invent candidate IDs."},
-        {"role": "user", "content": _prompt(task_payload, candidates)},
+        {"role": "user", "content": _prompt(task_payload, candidates, rag_context=rag_context)},
     ]
     started = time.perf_counter()
     errors = []

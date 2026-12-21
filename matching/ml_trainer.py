@@ -85,6 +85,8 @@ class StaffingMLTrainer:
     def fetch_training_data_with_meta(
         cls,
         feature_schema_version: Optional[str] = None,
+        include_synthetic: bool = False,
+        only_valid_quality: bool = True,
     ) -> Tuple[np.ndarray, np.ndarray, int, List[Dict[str, Any]]]:
         """
         Извлекает выборку (X, y) и метаданные строк (ID, временные метки)
@@ -92,9 +94,22 @@ class StaffingMLTrainer:
         ai_staffing.model_training_examples.
         При передаче feature_schema_version (например, 'v2.0-asof') берёт
         только снимки указанной версии (без смешивания со старыми снимками).
+        По умолчанию исключает синтетические исходы и записи с неполным качеством.
         """
-        where_extra = " AND tas.feature_schema_version = %s" if feature_schema_version else ""
-        params = [feature_schema_version] if feature_schema_version else []
+        where_clauses = ["tas.criterion_k IS NOT NULL"]
+        params: List[Any] = []
+        if feature_schema_version:
+            where_clauses.append("tas.feature_schema_version = %s")
+            params.append(feature_schema_version)
+        if only_valid_quality:
+            where_clauses.append("tout.data_quality_status = 'valid'")
+        if not include_synthetic:
+            where_clauses.append("COALESCE(tout.outcome_labels->>'synthetic', 'false') <> 'true'")
+            where_clauses.append("COALESCE(tout.assessed_by, '') <> 'synthetic_backfill'")
+        where_clauses.append(
+            "(tout.outcome_labels->>'target_success' IS NULL OR tout.outcome_labels->>'target_success' IN ('true', 'false'))"
+        )
+        where_sql = " AND ".join(where_clauses)
         with connection.cursor() as cursor:
             cursor.execute(f"""
                 SELECT DISTINCT ON (tas.snapshot_id)
@@ -127,7 +142,7 @@ class StaffingMLTrainer:
                     OR (tex.task_id = ta.task_id AND tex.employee_id = ta.employee_id)
                 )
                 JOIN ai_staffing.task_outcomes tout ON tout.execution_id = tex.execution_id
-                WHERE tas.criterion_k IS NOT NULL{where_extra}
+                WHERE {where_sql}
                 ORDER BY tas.snapshot_id, tout.assessed_at DESC;
             """, params)
             rows = cursor.fetchall()

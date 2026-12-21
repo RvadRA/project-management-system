@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
-import { AlertTriangle, BookOpen, ChevronDown, ChevronUp, Cpu, TrendingUp, X, Zap } from 'lucide-react';
+import { AlertTriangle, BookOpen, ChevronDown, ChevronUp, Cpu, FlaskConical, TrendingUp, X, Zap } from 'lucide-react';
 import api from '../api/client';
 import { useAppContext } from '../context/AppContext';
 import { complexityLabel, skillCategoryLabel, taskTypeLabel } from '../utils/localization';
@@ -8,6 +8,7 @@ import MemberRoleSelect from '../components/MemberRoleSelect';
 import AllocationInput from '../components/AllocationInput';
 import AssignmentConfirmDialog from '../components/matching/AssignmentConfirmDialog';
 import CandidateCard from '../components/matching/CandidateCard';
+import ExperimentsPanel from '../components/matching/ExperimentsPanel';
 import ModelRegistryBanner from '../components/matching/ModelRegistryBanner';
 import StaffingCandidateCard, { type StaffingCandidate } from '../components/matching/StaffingCandidateCard';
 import { projectPerms, resolveMemberRole } from '../utils/roles';
@@ -111,7 +112,7 @@ export default function Matching() {
     skills_warning?: string;
   } | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<number | ''>('');
-  const [pageTab, setPageTab] = useState<'matching' | 'models'>('matching');
+  const [pageTab, setPageTab] = useState<'matching' | 'models' | 'experiments'>('matching');
   const [showKnowledgeDocs, setShowKnowledgeDocs] = useState(false);
   const [loadingStep, setLoadingStep] = useState(0);
   const [activeModelSummary, setActiveModelSummary] = useState<{ version_label: string; model_type: string } | null>(null);
@@ -573,10 +574,23 @@ export default function Matching() {
           >
             <Cpu size={13} /> Управление моделями
           </button>
+          <button
+            type="button"
+            onClick={() => setPageTab('experiments')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg transition-all ${
+              pageTab === 'experiments'
+                ? 'bg-emerald-600 text-white shadow-sm'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <FlaskConical size={13} /> Эксперименты
+          </button>
         </div>
       </div>
 
-      {pageTab === 'models' ? (
+      {pageTab === 'experiments' ? (
+        <ExperimentsPanel />
+      ) : pageTab === 'models' ? (
         <ModelRegistryBanner
           onModelChanged={() => {
             api.get('/matching/staffing-models/')
