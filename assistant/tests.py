@@ -40,7 +40,12 @@ LOCAL_SETTINGS = dict(
     OLLAMA_KEEP_ALIVE='5m',
 )
 LOCAL = 'ollama:qwen3:4b'
-HEALTHY = {'available': True, 'model_installed': True, 'error': ''}
+HEALTHY = {
+    'available': True,
+    'model_installed': True,
+    'installed_models': ['qwen3:4b'],
+    'error': '',
+}
 
 
 class ollama:
