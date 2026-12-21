@@ -25,6 +25,8 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument('--allow-demo-passwords', action='store_true',
                             help='Разрешить демо-пароли вне режима отладки (не для боевого сервера)')
+        parser.add_argument('--sync-demo-passwords', action='store_true',
+                            help='Сбросить пароли 4 основных демо-ролей к значениям из README.md')
 
     def handle(self, *args, **options):
         from django.conf import settings
@@ -62,10 +64,16 @@ class Command(BaseCommand):
                 'domain': 'Management',
             },
         )
-        if created:
-            admin.set_password('admin123')
+        demo_passwords = {
+            'admin': 'PMS_Admin_2026!',
+            'g.orlova': 'PMS_Portfolio_2026!',
+            'p.sidorov': 'PMS_Manager_2026!',
+            'a.ivanov': 'PMS_Employee_2026!',
+        }
+        if created or options.get('sync_demo_passwords'):
+            admin.set_password(demo_passwords['admin'])
             admin.save()
-            self.stdout.write(f'  Created admin: admin / admin123')
+            self.stdout.write(f"  Set admin: admin / {demo_passwords['admin']}")
         else:
             self.stdout.write(f'  Admin already exists, skipping.')
 
@@ -168,10 +176,11 @@ class Command(BaseCommand):
                 username=data['username'],
                 defaults={**data, 'role': role},
             )
-            if created:
-                user.set_password('password123')
+            if created or (options.get('sync_demo_passwords') and emp_data['username'] in demo_passwords):
+                pw = demo_passwords.get(emp_data['username'], 'password123')
+                user.set_password(pw)
                 user.save()
-                self.stdout.write(f"  Created employee: {user.username} / password123")
+                self.stdout.write(f"  Set employee: {user.username} / {pw}")
 
             domain = data.get('domain', '')
             profile, _ = EmployeeProfile.objects.update_or_create(

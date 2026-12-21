@@ -66,6 +66,7 @@ htmlcov/
 
 # Matching experiment outputs
 /experiments/results/
+/experiments/jobs_state.json
 catboost_info/
 
 # Thesis / draft documents and screenshots (kept locally, excluded from Git)

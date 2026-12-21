@@ -1,103 +1,207 @@
-# ProjectMS: установка и демонстрация
+# ProjectMS: полное руководство для локальной проверки
 
-## Что понадобится
+Это руководство запускает ProjectMS на компьютере рецензента и создаёт отдельную демонстрационную БД `pms_synthv2_test`. Вариант с Docker проще, вариант без Docker использует PostgreSQL и Redis, установленные в Windows. Приложение не подключается к базе автора и не загружает его локальную БД: проект создаёт тестовые записи из включённой синтетической фикстуры.
 
-- Git.
-- Docker Desktop с Docker Compose v2.
-- Для LLM-функций дополнительно нужна Ollama с моделями `qwen3:4b` и `qwen3-embedding:0.6b`. Без Ollama приложение запускается с доступным fallback-подбором.
+## 1. Что будет установлено и запущено
 
-## Запуск в Docker
+- PostgreSQL — проекты, пользователи, задачи и AI Staffing реестр.
+- Redis — очередь фоновых задач.
+- Django API — `http://localhost:8000`.
+- React UI — `http://localhost:5173`.
+- Celery worker — фоновые задачи.
+- Ollama — необязательна; без неё подбор использует fallback. Для LLM-функций нужны `qwen3:4b` и `qwen3-embedding:0.6b`.
 
-Клонируйте репозиторий и перейдите в его папку:
+Установите Git. Для варианта A установите Docker Desktop. Для варианта B установите Python 3.12+, Node.js 22+, PostgreSQL 15 с расширением pgvector и Redis (на Windows удобнее запустить Redis в WSL2).
 
-```bash
+## 2. Получить проект
+
+```powershell
 git clone https://github.com/RvadRA/project-management-system.git
 cd project-management-system
-cp .env.example .env
-docker compose up --build -d
+Copy-Item .env.example .env
 ```
 
-В Windows PowerShell используйте `Copy-Item .env.example .env` вместо `cp`.
-Compose соберёт и запустит PostgreSQL, Redis, Django API, Celery и React UI.
-При первом запуске Django сам применит миграции и создаст экспертную модель.
+Все следующие команды выполняются из папки проекта, если отдельно не указано иное.
 
-Проверить состояние можно командой `docker compose ps`. Страницы приложения:
+## Вариант A — Docker Desktop
 
-- UI: <http://localhost:5173>
-- API: <http://localhost:8000>
-- Django admin: <http://localhost:8000/admin/>
+### A1. Запустить весь стек
 
-## Демонстрационные данные и вход
+Убедитесь, что Docker Desktop открыт и показывает, что Docker Engine запущен. Затем в PowerShell:
 
-После первого старта наполните пустую базу примерами. Эти команды добавляют стандартный демонстрационный набор приложения и отдельный синтетический набор для подбора и ML-экспериментов:
+```powershell
+docker compose up --build -d
+docker compose ps
+```
 
-```bash
+При первом запуске скачивание образов и сборка могут занять несколько минут. Backend автоматически применяет миграции. Не запускайте `docker compose down -v`: эта команда удалит том с базой этого Compose-проекта.
+
+### A2. Создать тестовые данные и роли
+
+Выполните один раз после старта:
+
+```powershell
 docker compose exec backend python manage.py seed_data
 docker compose exec backend python manage.py import_synthetic_v2 --prefix REVIEW --shift-months 12
 ```
 
-Для входа в локальную демонстрацию: `admin` / `admin123`. Пароль общедоступный и годится только для локального просмотра. Не выставляйте такой экземпляр в интернет.
+Эти команды добавят обычную демо-команду с несколькими ролями и отдельные синтетические записи сотрудников, навыков, загрузки, проектов и задач. Повторный импорт `REVIEW` обновляет только записи с этим префиксом. База называется `pms_synthv2_test`, если перед запуском в `.env` задано `DB_NAME=pms_synthv2_test`.
 
-Синтетическая фикстура содержит 30 вымышленных сотрудников и 300 задач. Она не включает записи из локальной базы автора. Команда импорта повторно обновляет данные с префиксом `REVIEW`; остальные строки базы она не удаляет. Для предварительного просмотра импорта без записи используйте:
+### A3. Открыть приложение
 
-```bash
-docker compose exec backend python manage.py import_synthetic_v2 --prefix REVIEW --shift-months 12 --dry-run
+- Приложение: <http://localhost:5173>
+- API: <http://localhost:8000>
+- Django admin: <http://localhost:8000/admin/>
+
+Остановка без удаления данных: `docker compose down`. Повторный запуск: `docker compose up -d`.
+
+## Вариант B — Windows без Docker
+
+### B1. Установить PostgreSQL и Redis
+
+Установите PostgreSQL 15, запомните пароль пользователя `postgres` и убедитесь, что сервер запущен. Установите расширение pgvector для PostgreSQL 15. Установите Redis в WSL2 и запустите его командой `sudo service redis-server start`; Redis должен слушать `localhost:6379`.
+
+Откройте SQL Shell (psql) или pgAdmin и создайте отдельную тестовую базу:
+
+```sql
+CREATE DATABASE pms_synthv2_test;
 ```
 
-## Ollama (необязательно)
+Затем подключитесь к `pms_synthv2_test` и включите расширение:
 
-Установите Ollama на компьютере и загрузите модели:
-
-```bash
-ollama pull qwen3:4b
-ollama pull qwen3-embedding:0.6b
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
 ```
 
-Compose по умолчанию обращается к Ollama на Windows/macOS-хосте через `host.docker.internal:11434`. Проверка из backend:
+Если у пользователя `postgres` уже есть нужные права, отдельного пользователя создавать не нужно.
 
-```bash
-docker compose exec backend python -c "import requests; print(requests.get('http://host.docker.internal:11434/api/tags', timeout=5).status_code)"
-```
+### B2. Настроить Python и backend
 
-## Остановка и данные
+В PowerShell из корня проекта:
 
-```bash
-docker compose down
-```
-
-Эта команда останавливает контейнеры, но сохраняет PostgreSQL volume. `docker compose down -v` удаляет volume и базу этого Compose-проекта — не используйте её, если хотите сохранить данные.
-
-Логи: `docker compose logs -f backend`, `docker compose logs -f celery`.
-Перезапуск: `docker compose restart`.
-
-## Запуск без Docker
-
-Для локального запуска нужны Python, Node.js, PostgreSQL и Redis. Создайте `.env` на основе `.env.example`, укажите подключение к своей локальной БД, затем:
-
-```bash
-python -m venv venv
-source venv/bin/activate
+```powershell
+py -3.12 -m venv venv
+.\venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
 pip install -r requirements.txt
+```
+
+Если PowerShell запрещает активацию, можно без изменения системной политики вызывать Python напрямую: `.\venv\Scripts\python.exe`.
+
+Откройте `.env` и задайте локальные параметры БД (вставьте пароль PostgreSQL, который выбрали при установке):
+
+```dotenv
+DJANGO_DEBUG=True
+DJANGO_USE_HTTPS=False
+DJANGO_ALLOWED_HOSTS=localhost,127.0.0.1
+CORS_ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
+CSRF_TRUSTED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
+DB_NAME=pms_synthv2_test
+DB_USER=postgres
+DB_PASSWORD=ВАШ_ЛОКАЛЬНЫЙ_ПАРОЛЬ_POSTGRES
+DB_HOST=127.0.0.1
+DB_PORT=5432
+CELERY_BROKER_URL=redis://127.0.0.1:6379/0
+CELERY_RESULT_BACKEND=redis://127.0.0.1:6379/0
+```
+
+В `.env` должно остаться одно значение `DB_NAME`. Файл `.env` не публикуйте.
+
+Примените миграции и наполните именно `pms_synthv2_test`:
+
+```powershell
 python manage.py migrate
 python manage.py init_ai_staffing --seed-expert
 python manage.py seed_data
 python manage.py import_synthetic_v2 --prefix REVIEW --shift-months 12
-python manage.py runserver
 ```
 
-В отдельном терминале:
+### B3. Установить frontend и запустить процессы
 
-```bash
+Откройте второй PowerShell в папке проекта:
+
+```powershell
 cd frontend
 npm ci
 npm run dev
 ```
 
-На Windows PowerShell активируйте среду командой `.\venv\Scripts\Activate.ps1`.
+В первом окне оставьте backend запущенным командой:
 
-## Диагностика
+```powershell
+python manage.py runserver 127.0.0.1:8000
+```
 
-- Если UI не открывается, проверьте `docker compose ps` и логи backend/frontend.
-- Если порт занят, остановите другой локальный сервис или измените внешний порт в `.env` (`DB_DOCKER_PORT`, `REDIS_DOCKER_PORT`). Порты UI/API задаются в `docker-compose.yml`.
-- Если AI помечен как недоступный, проверьте Ollama и наличие обеих моделей. Обычная работа приложения и эвристический подбор не требуют Ollama.
-- Перед отправкой изменений проверьте `git status`; `.env`, локальные дампы БД и runtime-файлы не должны попадать в Git.
+Для фоновых задач откройте третье окно, активируйте venv и запустите worker:
+
+```powershell
+cd ПУТЬ_К_ПРОЕКТУ
+.\venv\Scripts\Activate.ps1
+celery -A config worker -l info -P eventlet
+```
+
+Для просмотра основных страниц backend и frontend достаточно. Откройте <http://localhost:5173>.
+
+### Bash (Linux/macOS или Git Bash)
+
+После установки PostgreSQL/Redis и настройки `.env` используйте:
+
+```bash
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+cd frontend && npm ci && cd ..
+python manage.py migrate
+python manage.py init_ai_staffing --seed-expert
+python manage.py seed_data
+python manage.py import_synthetic_v2 --prefix REVIEW --shift-months 12
+```
+
+Терминал backend: `source venv/bin/activate && python manage.py runserver 127.0.0.1:8000`.
+Терминал frontend: `cd frontend && npm run dev`.
+Redis должен быть запущен. Для Celery используйте `celery -A config worker -l info`.
+
+## 3. Учётные записи демо-ролей
+
+Команда `seed_data` создаёт учётные записи только если их ещё нет. Общий тестовый пароль — `password123`; администратор — `admin123`.
+
+| Роль | Логин | Пароль |
+| --- | --- | --- |
+| Администратор | `admin` | `admin123` |
+| Руководитель портфеля | `g.orlova` | `password123` |
+| Менеджер проекта | `p.sidorov` | `password123` |
+| Сотрудник | `a.ivanov` | `password123` |
+| Сотрудник | `m.smirnova` | `password123` |
+| Аналитик | `d.petrov` | `password123` |
+| Сотрудник | `e.kozlova` | `password123` |
+| Сотрудник | `n.volkov` | `password123` |
+| QA-сотрудник | `s.lebedeva` | `password123` |
+
+Это публичные локальные демо-пароли. Не используйте их на сервере. Сотрудники, созданные импортом `REVIEW`, имеют непригодный пароль и предназначены для каталога и подбора; для входа в интерфейс используйте перечисленные аккаунты.
+
+## 4. Что проверять в приложении
+
+1. **Дашборд** — сводка проектов и задач, доступная текущей роли.
+2. **Мой кабинет** — личные задачи, профиль и уведомления.
+3. **Проекты** — список проектов, участники, статусы и план работ. Откройте проект, чтобы посмотреть его задачи и состав.
+4. **Процессы** — workflow-процессы и задачи; исполнитель может открыть назначенную задачу и обновлять её статус.
+5. **Команда** — сотрудники, их должности, навыки и профиль; данные синтетической группы помечены префиксом `[REVIEW]`.
+6. **Подбор команды → Подбор исполнителей** — общий подбор по критериям и подбор под конкретную задачу; выберите задачу и нажмите поиск, чтобы сравнить кандидатов, баллы и объяснения.
+7. **Подбор команды → Управление моделями** — текущая активная версия, диагностика обучающих данных, обучение трудозатрат/сроков, реестр, активация разрешённых версий и аналитика. Кандидат со статусом `under_review` gate не прошёл.
+8. **Подбор команды → Эксперименты** — запуск сравнения Rule, Embeddings, Hybrid, LogReg, GBDT, LLM и RAG; просмотр истории и выгрузка CSV/JSON/HTML отчёта.
+9. **Аналитика** — агрегированные показатели проектов/задач.
+10. **Календарь** — сроки и календарные записи.
+11. **Библиотека планов работ** — шаблоны и заготовки планирования.
+12. **Журнал аудита** — журнал действий, доступ зависит от роли.
+
+Наличие кнопки и возможность записи зависят от роли: сначала войдите под `admin`, затем выйдите и проверьте `p.sidorov` и `a.ivanov`. Ollama-функции в подборе/экспериментах требуют запущенной Ollama; остальные режимы используют fallback.
+
+## 5. Проверка и устранение проблем
+
+- Backend: `python manage.py check`.
+- Docker: `docker compose ps`, `docker compose logs -f backend`, `docker compose logs -f frontend`.
+- Локально: убедитесь, что PostgreSQL слушает 5432, Redis — 6379, backend — 8000, frontend — 5173.
+- Если подключилась не та БД, проверьте единственную строку `DB_NAME` в `.env` и перезапустите backend.
+- `seed_data` создаёт только стандартную демо-команду; `import_synthetic_v2 --prefix REVIEW` добавляет большой набор и не удаляет чужие строки.
+- Для полной очистки локальной тестовой БД используйте только PostgreSQL admin-инструменты, предварительно убедившись, что подключены именно к `pms_synthv2_test`. Не выполняйте эту операцию на рабочей БД.
+
