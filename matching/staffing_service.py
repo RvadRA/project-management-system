@@ -1046,6 +1046,10 @@ class StaffingService:
                     "skill_sources": analysis_meta.get("skill_sources", []),
                     "analysis_model": analysis_meta.get("model_name"),
                     "prompt_version": analysis_meta.get("prompt_version"),
+                    "llm_task_type": analysis_meta.get("llm_task_type"),
+                    "llm_complexity": analysis_meta.get("llm_complexity"),
+                    "llm_summary": analysis_meta.get("llm_summary"),
+                    "rag_used_in_llm": analysis_meta.get("rag_used_in_llm", False),
                     "related_docs": related_docs,
                     "predictions": {
                         c["employee_uuid"]: {
@@ -1098,7 +1102,7 @@ class StaffingService:
                         candidate_id, feature_values, criterion_k, criterion_p,
                         criterion_t, criterion_q, criterion_a, criterion_d, feature_schema_version
                     ) VALUES (
-                        %s, %s::jsonb, %s, %s, %s, %s, %s, %s, 'v1.0'
+                        %s, %s::jsonb, %s, %s, %s, %s, %s, %s, 'v2.0-asof'
                     );
                 """, [
                     cand_id,
@@ -1290,7 +1294,7 @@ class StaffingService:
                 ) VALUES (
                     %s, %s, %s, now(), %s::jsonb,
                     %s, %s, %s, %s, %s, %s,
-                    %s::jsonb, %s::jsonb, 'v1.0'
+                    %s::jsonb, %s::jsonb, 'v2.0-asof'
                 );
             """, [
                 assignment_id,
@@ -1332,14 +1336,19 @@ class StaffingService:
         emp_uuid = cls.sync_employee(task.assigned_to.profile)
 
         planned_hours = float(task.estimated_hours or 8.0)
-        actual_hours = float(actual_effort_hours) if actual_effort_hours is not None else planned_hours
-        effort_dev_pct = round(((actual_hours - planned_hours) / planned_hours) * 100.0, 2) if planned_hours > 0 else 0.0
+        actual_hours = float(actual_effort_hours) if actual_effort_hours is not None else None
+        if actual_hours is not None and planned_hours > 0:
+            effort_dev_pct = round(((actual_hours - planned_hours) / planned_hours) * 100.0, 2)
+        else:
+            effort_dev_pct = None
 
         finished_at = task.completed_at or timezone.now()
         if task.due_date is not None:
             on_time = bool(finished_at <= task.due_date)
-        else:
+        elif effort_dev_pct is not None:
             on_time = bool(effort_dev_pct <= 10.0)
+        else:
+            on_time = None
 
         # Целевой бинарный показатель успешности:
         # задача принята, нет критических дефектов, не более 1 возврата на доработку и качество >= 70
@@ -1392,6 +1401,7 @@ class StaffingService:
                 effort_dev_pct,
                 json.dumps({
                     "target_success": target_success,
+                    "actual_effort_recorded": actual_hours is not None,
                     "review_comment": review_comment,
                     "recorded_at": timezone.now().isoformat()
                 }, ensure_ascii=False)

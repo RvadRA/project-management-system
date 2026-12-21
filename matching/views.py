@@ -540,11 +540,16 @@ class MatchingViewSet(viewsets.ViewSet):
         required_skills = request.data.get('required_skills')
         skills_extraction_status = 'explicit' if required_skills is not None else 'none_extracted'
         task_analysis_meta = {}
+        pre_fetched_docs = StaffingService._fetch_related_docs(task, user=request.user)
+        rag_context = '\n'.join(
+            f"- {d.get('title', '')}: {d.get('snippet', '')}"
+            for d in pre_fetched_docs
+        )
         if required_skills is None:
             from .ai import OllamaUnavailable, analyse_task
             from .models import Skill
             try:
-                analysis = analyse_task(task)
+                analysis = analyse_task(task, rag_context=rag_context)
                 extracted_names = analysis.get('skills') or []
                 if extracted_names:
                     by_lower = {s.name.lower(): s for s in Skill.objects.filter(name__in=extracted_names)}
@@ -559,6 +564,10 @@ class MatchingViewSet(viewsets.ViewSet):
                     'skill_sources': analysis.get('skill_sources', {}),
                     'model_name': analysis.get('model_name'),
                     'prompt_version': analysis.get('prompt_version'),
+                    'llm_task_type': analysis.get('task_type'),
+                    'llm_complexity': analysis.get('complexity'),
+                    'llm_summary': analysis.get('summary'),
+                    'rag_used_in_llm': bool(rag_context),
                 }
             except OllamaUnavailable:
                 pass

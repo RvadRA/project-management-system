@@ -2,6 +2,8 @@
 
 Веб-система управления IT-проектами и процессами с гибридным модулем подбора исполнителей **AI Staffing** (экспертная оценка `K, P, T, Q, A, D`, LLM-анализ задач, семантический поиск / RAG, ML-модели прогнозирования и непрерывного обучения).
 
+> **Тема магистерской диссертации:** «Разработка интеллектуальной системы подбора исполнителей в системе управления IT-проектами на основе использования большой языковой модели».
+
 ## Основной стек
 
 - **Backend:** Python 3.14, Django 6.0, Django REST Framework, SimpleJWT, Celery + Redis
@@ -31,36 +33,82 @@
 
 ## Локальный запуск (разработка)
 
-### Backend
-```bash
+### Вариант A: Локальный PostgreSQL на Windows (порт `5432`, пользователь `postgres`)
+
+Это основной вариант локальной разработки. Настройки по умолчанию берутся из `.env`.
+
+**1. Первичная настройка (один раз):**
+```powershell
 python -m venv venv
-venv\Scripts\activate  # Linux/macOS: source venv/bin/activate
+.\venv\Scripts\activate
 pip install -r requirements.txt
-copy .env.example .env  # настройте DB_*, DJANGO_SECRET_KEY
+copy .env.example .env  # заполните DB_*, DJANGO_SECRET_KEY
 python manage.py migrate
 python manage.py init_ai_staffing --seed-expert
-python manage.py runserver
 ```
 
-### Frontend
+**2. Запуск Backend (Windows PowerShell):**
+> В PowerShell вместо `export` используется `$env:ПЕРЕМЕННАЯ="значение"`.
+```powershell
+$env:DB_NAME="pms_db"          # основная БД (или "pms_synthv2_test" для тестовых данных)
+$env:DB_USER="postgres"
+$env:DB_HOST="127.0.0.1"
+$env:DB_PORT="5432"
+.\venv\Scripts\python.exe manage.py runserver
+```
+
+*(То же самое в **Git Bash** или Linux/macOS:)*
 ```bash
+DB_NAME=pms_db DB_USER=postgres DB_HOST=127.0.0.1 DB_PORT=5432 ./venv/Scripts/python.exe manage.py runserver
+```
+
+**3. Запуск Frontend (в отдельном терминале):**
+```powershell
 cd frontend
-npm ci
+npm ci      # только при первой установке или изменении зависимостей
 npm run dev
 ```
 
+После запуска:
+- **Frontend:** `http://localhost:5173`
+- **Backend API:** `http://localhost:8000`
+
+### Вариант B: База данных в Docker (порт `5433`, пользователь `pms_user`)
+
+Если локальный PostgreSQL не установлен, можно поднять БД через [docker-compose.yml](docker-compose.yml):
+```powershell
+docker compose up -d db
+# (опционально с pgvector на порту 5434): docker compose --profile pgvector up -d db_pgvector
+# (опционально Redis + Celery): docker compose --profile workers up -d
+```
+После этого запускайте Backend с портом `5433` и пользователем `pms_user`:
+```powershell
+$env:DB_NAME="pms_db"
+$env:DB_USER="pms_user"
+$env:DB_HOST="127.0.0.1"
+$env:DB_PORT="5433"
+.\venv\Scripts\python.exe manage.py runserver
+```
+
+### Локальный ИИ (Ollama) — опционально
+```powershell
+ollama pull qwen3:4b
+ollama pull qwen3-embedding:0.6b
+```
+Если Ollama недоступна, подбор исполнителей автоматически работает в детерминированном fallback-режиме.
+
 ### Полезные команды
-```bash
+```powershell
 # Проверка системы и тесты
-python manage.py check
-python manage.py test accounts projects workflows plans matching notifications assistant --noinput
-python manage.py test matching --noinput
+.\venv\Scripts\python.exe manage.py check
+.\venv\Scripts\python.exe manage.py test accounts projects workflows plans matching notifications assistant --noinput
+.\venv\Scripts\python.exe manage.py test matching --noinput
 
 # Наполнение Базы знаний и индексация векторов
-python manage.py seed_knowledge_base
+.\venv\Scripts\python.exe manage.py seed_knowledge_base
 
 # Проверка готовности к автообучению ML
-python manage.py staffing_autotrain --dry-run
+.\venv\Scripts\python.exe manage.py staffing_autotrain --dry-run
 
 # Frontend тесты и сборка
 npm --prefix frontend test -- --run
@@ -71,12 +119,26 @@ npm --prefix frontend run build
 
 Подробная инструкция и чек-лист: [DEPLOYMENT_READINESS_RU.md](DEPLOYMENT_READINESS_RU.md).
 
-```bash
-cp .env.prod.example .env
-# Заполните DJANGO_SECRET_KEY, DB_PASSWORD, ALLOWED_HOSTS, CORS_ALLOWED_ORIGINS, CSRF_TRUSTED_ORIGINS
-docker compose -f docker-compose.prod.yml up -d --build
-docker compose -f docker-compose.prod.yml exec backend python manage.py createsuperuser
-```
+В production все сервисы запускаются в контейнерах через [docker-compose.prod.yml](docker-compose.prod.yml): `db` (`pgvector/pgvector:pg15`), `redis`, `backend` (Gunicorn + автомиграции + `init_ai_staffing`), `celery_worker`, `celery_beat`, `frontend` (Nginx + собранный React).
+
+1. **Установите и подготовьте Ollama на сервере** (до или после старта контейнеров, чтобы модели были скачаны локально на сервере):
+   ```bash
+   ollama pull qwen3:4b
+   ollama pull qwen3-embedding:0.6b
+   ```
+   В `.env` на сервере укажите `OLLAMA_BASE_URL=http://host.docker.internal:11434` (или URL отдельного Ollama-сервера/контейнера). Если Ollama не установлена, система запустится в fallback-режиме.
+
+2. **Настройте `.env` и запустите проект:**
+   ```bash
+   cp .env.prod.example .env
+   # Заполните DJANGO_SECRET_KEY, DB_PASSWORD, ALLOWED_HOSTS, CORS_ALLOWED_ORIGINS, CSRF_TRUSTED_ORIGINS
+   docker compose -f docker-compose.prod.yml up -d --build
+   docker compose -f docker-compose.prod.yml exec backend python manage.py createsuperuser
+   ```
+   При необходимости также можно выполнить индексацию Базы знаний:
+   ```bash
+   docker compose -f docker-compose.prod.yml exec backend python manage.py seed_knowledge_base
+   ```
 
 ## Архитектурные документы
 - [docs/ARCHITECTURE_CANONICAL_DATA.md](docs/ARCHITECTURE_CANONICAL_DATA.md) — канонические источники данных (`public` и `ai_staffing`)

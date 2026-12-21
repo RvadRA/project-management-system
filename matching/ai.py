@@ -606,10 +606,11 @@ def _skill_sources(task, skill_names):
     return sources
 
 
-def analyse_task(task, timeout=None):
+def analyse_task(task, timeout=None, rag_context=''):
     """Return schema-validated task facts with source attribution; ungrounded skills are discarded."""
     known = list(Skill.objects.values_list('name', flat=True))
     source_text = task_source_text(task)
+    rag_block = (rag_context or '').strip()[:1500]
     prompt = (
         'Extract task requirements. Return JSON only with keys skills (array of names), '
         'task_type, complexity (low|medium|high), and summary. Use only exact skill names '
@@ -617,6 +618,7 @@ def analyse_task(task, timeout=None):
         'when it is explicitly present in the task context below; do not infer skills from '
         'a generic task title.\nTask context:\n'
         f'{source_text or "(empty)"}'
+        + (f'\n\nReference project documentation (RAG context, use for complexity/summary only):\n{rag_block}' if rag_block else '')
     )
     result = None
     last_exc = None
