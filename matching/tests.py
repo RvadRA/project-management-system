@@ -723,7 +723,8 @@ class LocalAIRecommendationTests(ScoringTestCase):
 class RealOllamaIntegrationTests(ScoringTestCase):
     @classmethod
     def setUpClass(cls):
-        super().setUpClass()
+        # Проверяем доступность Ollama ДО super().setUpClass(), иначе SkipTest
+        # после открытия транзакции TestCase в Django 6 оставляет соединение закрытым.
         try:
             response = requests.get(
                 f"{settings.OLLAMA_BASE_URL.rstrip('/')}/api/tags", timeout=5,
@@ -735,6 +736,7 @@ class RealOllamaIntegrationTests(ScoringTestCase):
         missing = {settings.OLLAMA_CHAT_MODEL, settings.OLLAMA_EMBED_MODEL} - installed
         if missing:
             raise SkipTest(f'Ollama models are missing: {", ".join(sorted(missing))}')
+        super().setUpClass()
 
     def test_real_models_extract_embed_and_explain(self):
         docker = Skill.objects.create(name='Docker')
