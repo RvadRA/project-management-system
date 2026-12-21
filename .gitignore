@@ -68,6 +68,20 @@ htmlcov/
 /experiments/results/
 catboost_info/
 
+# Thesis / draft documents and screenshots (kept locally, excluded from Git)
+_assign_pages/
+_diagrams/
+_diary_filled_pages/
+_fig_pages/
+_pages/
+_thesis3_pages/
+_assignment_filled.pdf
+_diary_dump.txt
+_thesis*
+update_thesis_docx.py
+stt-prototype/
+.claude/
+
 # Celery
 celerybeat-schedule
 dump.rdb
